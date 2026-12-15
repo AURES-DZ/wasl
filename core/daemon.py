@@ -1,0 +1,598 @@
+"""Device daemon: listeners (mTLS transfer, LAN beacons, local control),
+boot recovery, outbound scheduler, pairing and trust administration.
+
+This is the simulated-device process used by the OFF tests (two daemons
+on one host = two devices). The control socket is loopback-only and is
+the simulation stand-in for in-process/platform IPC in a shipped app;
+it is never a network service.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import queue
+import socket
+import ssl
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from . import discovery as disc
+from . import identity as idmod
+from . import transport as tx
+from .store import Store, policy_eligibility
+from .transfer import (ReceiverEngine, SenderEngine, TransferError,
+                       build_manifest, reconcile_rename_journals)
+
+
+def _parse_addr(addr: str):
+    host, port = addr.rsplit(":", 1)
+    return host, int(port)
+
+
+class DeviceDaemon:
+    def __init__(self, data_dir: str, tls_port: int, control_port: int,
+                 discovery_port: int, receive_root: str | None = None):
+        self.data_dir = Path(data_dir)
+        self.identity = idmod.load_identity(self.data_dir)
+        self.tls_port = tls_port
+        self.control_port = control_port
+        self.discovery_port = discovery_port
+        self.receive_root = Path(receive_root) if receive_root else self.data_dir / "received"
+        self.receive_root.mkdir(parents=True, exist_ok=True)
+        self.store = Store(self.data_dir)
+        if not self.store.get_setting("receive_root"):
+            self.store.set_setting("receive_root", str(self.receive_root))
+        else:
+            self.receive_root = Path(self.store.get_setting("receive_root"))
+            self.receive_root.mkdir(parents=True, exist_ok=True)
+        self.orchestrator = disc.DiscoveryOrchestrator(self.store, self.identity)
+        self.receiver = ReceiverEngine(self.identity, self.store, str(self.receive_root))
+        self.sender = SenderEngine(self.identity, self.store, self._connect_tls)
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self.recovered: dict = {}
+        # Persistent worker pools only: this host's runtime aborts when a
+        # short-lived thread exits holding socket objects (reproduced with
+        # plain sockets in isolation). Connection work therefore always
+        # runs on long-lived workers fed by queues.
+        self._tls_queue: queue.Queue = queue.Queue(maxsize=64)
+        self._control_queue: queue.Queue = queue.Queue(maxsize=64)
+
+    # ---------------------------------------------------------- transport
+    def tls_addr(self) -> str:
+        return f"127.0.0.1:{self.tls_port}"
+
+    def _connect_tls(self, addr: str) -> tx.Conn:
+        host, port = _parse_addr(addr)
+        raw = socket.create_connection((host, port), timeout=10)
+        wrapped = tx.client_context().wrap_socket(raw, server_hostname="localhost")
+        self.store.log_network("out", host, port, "transfer", "connected")
+        return tx.Conn(wrapped)
+
+    # ---------------------------------------------------------- lifecycle
+    def start(self) -> None:
+        self.recovered = self.store.recover_on_boot()
+        self.recovered["rename"] = reconcile_rename_journals(self.store, self.receiver)
+        self.store.log_event(None, "boot_recovery", json.dumps(self.recovered)[:200])
+        for target, args in (
+            (self._tls_loop, ()), (self._control_loop, ()),
+            (self._scheduler_loop, ()), (self._tls_worker_loop, ()),
+            (self._tls_worker_loop, ()), (self._control_worker_loop, ()),
+            (self._control_worker_loop, ()),
+        ):
+            t = threading.Thread(target=target, args=args, daemon=True)
+            t.start(); self._threads.append(t)
+        # LAN beacon listener + sender (targets from settings, JSON list).
+        t = threading.Thread(target=disc.run_beacon_listener,
+                             args=(self.store, self.orchestrator,
+                                   self.discovery_port, self._stop), daemon=True)
+        t.start(); self._threads.append(t)
+        targets = self._beacon_targets()
+        t = threading.Thread(target=disc.run_beacon_sender,
+                             args=(self.store, self.identity, self.tls_addr(),
+                                   self.discovery_port, self._beacon_targets,
+                                   self._stop), daemon=True)
+        t.start(); self._threads.append(t)
+
+    def _beacon_targets(self):
+        out = []
+        raw = self.store.get_setting("beacon_targets", "[]")
+        try:
+            for host, port in json.loads(raw):
+                out.append((str(host), int(port)))
+        except Exception:
+            pass
+        if self.store.get_setting("lan_broadcast", "1") == "1":
+            out.append(("255.255.255.255", self.discovery_port))
+        return out
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ---------------------------------------------------------- TLS server
+    def _tls_loop(self):
+        ctx = tx.server_context(self.identity)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", self.tls_port))
+        srv.listen(16)
+        srv.settimeout(0.5)
+        try:
+            while not self._stop.is_set():
+                try:
+                    raw, addr = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    self._tls_queue.put_nowait((ctx, raw, addr))
+                except queue.Full:
+                    raw.close()
+        finally:
+            srv.close()
+
+    def _tls_worker_loop(self):
+        while not self._stop.is_set() or not self._tls_queue.empty():
+            try:
+                ctx, raw, addr = self._tls_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self._handle_tls_conn(ctx, raw, addr)
+            self._tls_queue.task_done()
+
+    def _handle_tls_conn(self, ctx, raw, addr):
+        conn = None
+        try:
+            wrapped = ctx.wrap_socket(raw, server_side=True)
+            self.store.log_network("in", addr[0], addr[1], "transfer", "connected")
+            conn = tx.Conn(wrapped)
+            peer, error, hello, intent = tx.server_verify_hello(
+                conn, self.store, allow_pairing=True)
+            if error is not None:
+                return
+            if intent == "pair":
+                conn.send({"type": "hello_ok", "info": tx.my_info(self.identity)})
+                hdr, _ = conn.recv()
+                if hdr.get("type") != "pair_confirm":
+                    return
+                confirm = bool(hdr.get("confirm"))
+                if peer is None:
+                    peer = self.store.upsert_peer(
+                        hello["fingerprint"], hello["device_id"], hello["name"],
+                        hello["pubkey"], hello["fingerprint"], trust_level="limited",
+                        last_addr=hdr.get("tls_addr"))
+                elif hdr.get("tls_addr"):
+                    self.store.upsert_peer(
+                        peer["peer_fp"], peer["device_id"], peer["name"],
+                        peer["pubkey_b64"], peer["cert_fp"],
+                        last_addr=hdr["tls_addr"])
+                if confirm:
+                    self.store.set_trust(peer["peer_fp"], "trusted",
+                                         "qr_pairing_mutual_confirm")
+                    conn.send({"type": "pair_ok", "info": tx.my_info(self.identity)})
+                else:
+                    conn.send({"type": "pair_declined"})
+                return
+            if peer is None:
+                conn.send({"type": "hello_reject", "reason": "unknown_peer"})
+                return
+            if peer["trust_level"] == "revoked":
+                conn.send({"type": "hello_reject", "reason": "revoked"})
+                return
+            conn.send({"type": "hello_ok", "info": tx.my_info(self.identity)})
+            hdr, _ = conn.recv()
+            if hdr.get("type") == "session_init":
+                self.receiver.handle_session(conn, self.store.get_peer(peer["peer_fp"]), hdr)
+        except (ssl.SSLError, OSError, tx.ProtocolError, TransferError, KeyError,
+                ValueError, json.JSONDecodeError):
+            # A failed/foreign connection must never take the daemon down.
+            # Errors here carry no secrets; details stay in the audit tables.
+            return
+        finally:
+            if conn is not None:
+                conn.close()
+            else:
+                try:
+                    raw.close()
+                except OSError:
+                    pass
+
+    # ---------------------------------------------------------- scheduler
+    def _scheduler_loop(self):
+        while not self._stop.is_set():
+            try:
+                self._schedule_once()
+            except Exception:
+                # Scheduler must survive any single job/platform failure;
+                # job states remain the source of truth on disk.
+                pass
+            self._stop.wait(0.3)
+
+    def _schedule_once(self):
+        now = time.time()
+        env = self.store.env_dict()
+        for job in self.store.schedulable_jobs("outbound"):
+            fresh = self.store.get_job(job["job_id"])
+            if fresh is None or fresh["state"] not in (
+                    "Queued", "Waiting", "WaitingForDevice", "Interrupted"):
+                continue
+            if now < float(fresh["next_attempt_at"] or 0):
+                continue
+            eligible, reason = policy_eligibility(fresh, env, datetime.now())
+            if not eligible:
+                target = "WaitingForApproval" if reason == "manual_approval_required" else "Waiting"
+                if fresh["state"] != target or fresh["reason"] != reason:
+                    self.store.update_job(fresh["job_id"], state=target, reason=reason)
+                continue
+            peer = self.store.get_peer(fresh["peer_fp"])
+            if peer is None or peer["trust_level"] == "revoked":
+                if peer is not None and peer["trust_level"] == "revoked":
+                    self.store.update_job(fresh["job_id"], state="AbandonedSecurity",
+                                          reason="peer_revoked")
+                continue
+            was_waiting = fresh["state"].startswith("Waiting")
+            result = self.orchestrator.resolve(fresh["peer_fp"], fresh["job_id"])
+            if not result["ok"]:
+                if fresh["state"] != "WaitingForDevice":
+                    self.store.log_event(fresh["job_id"], "waiting_for_device",
+                                         result["attempts"][0]["result"] if result["attempts"] else "")
+                self.store.update_job(
+                    fresh["job_id"], state="WaitingForDevice",
+                    reason="target_unavailable",
+                    state_detail=json.dumps({"attempts": result["attempts"]}),
+                    next_attempt_at=now + 1.5)
+                continue
+            if was_waiting:
+                self.store.notify(fresh["job_id"], "peer_available",
+                                  "The awaited device is available. View Pending Tasks.")
+            self.sender.run_job(fresh, result["addr"], result["route"])
+
+    # ---------------------------------------------------------- control plane
+    def _control_loop(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", self.control_port))
+        srv.listen(16)
+        srv.settimeout(0.5)
+        try:
+            while not self._stop.is_set():
+                try:
+                    raw, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    self._control_queue.put_nowait(raw)
+                except queue.Full:
+                    raw.close()
+        finally:
+            srv.close()
+
+    def _control_worker_loop(self):
+        while not self._stop.is_set() or not self._control_queue.empty():
+            try:
+                raw = self._control_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self._handle_control(raw)
+            self._control_queue.task_done()
+
+    def _handle_control(self, raw):
+        try:
+            data = b""
+            while b"\n" not in data:
+                chunk = raw.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > (1 << 20):
+                    break
+            if not data:
+                return
+            req = json.loads(data.decode().splitlines()[0])
+            resp = self.dispatch(req.get("cmd", ""), req.get("args") or {})
+            raw.sendall((json.dumps(resp) + "\n").encode())
+        except Exception as exc:
+            try:
+                raw.sendall((json.dumps(
+                    {"ok": False, "error": f"{type(exc).__name__}: {exc}"}) + "\n").encode())
+            except OSError:
+                pass
+        finally:
+            try:
+                raw.close()
+            except OSError:
+                pass
+
+    # ---------------------------------------------------------- commands
+    def _job_view(self, job: dict) -> dict:
+        view = dict(job)
+        view["ui"] = self.store.ui_state(job)
+        view["counts"] = self.store.chunk_counts(job["job_id"])
+        return view
+
+    def dispatch(self, cmd: str, args: dict) -> dict:
+        store = self.store
+        if cmd == "ping":
+            return {"ok": True, "device_id": self.identity.device_id,
+                    "name": self.identity.name, "fingerprint": self.identity.fingerprint}
+        if cmd == "status":
+            return {"ok": True, "device_id": self.identity.device_id,
+                    "name": self.identity.name, "fingerprint": self.identity.fingerprint,
+                    "fingerprint_grouped": idmod.group_fingerprint(self.identity.fingerprint),
+                    "zero_cloud": store.get_setting("zero_cloud", "1"),
+                    "relay_policy": store.get_setting("relay_policy", "forbidden"),
+                    "network_kind": store.get_setting("network_kind"),
+                    "internet_reachable": store.get_setting("internet_reachable"),
+                    "receive_root": str(self.receive_root),
+                    "recovered_on_boot": self.recovered,
+                    "jobs": [self._job_view(j) for j in store.list_jobs()],
+                    "peers": store.list_peers(),
+                    "notifications_unread": len(store.list_notifications(unread_only=True))}
+        if cmd == "job":
+            job = store.get_job(args["job_id"])
+            if job is None:
+                return {"ok": False, "error": "job_not_found"}
+            manifest = store.load_manifest(job["manifest_hash"]) or {}
+            return {"ok": True, "job": self._job_view(job),
+                    "files": [f["rel_path"] for f in manifest.get("files", [])],
+                    "events": store.job_events(job["job_id"])[-30:],
+                    "discovery": store.discovery_log(job["job_id"])}
+        if cmd == "peers":
+            return {"ok": True, "peers": store.list_peers()}
+        if cmd == "make_qr":
+            addrs = args.get("addrs") or [self.tls_addr()]
+            return {"ok": True,
+                    "qr": idmod.make_qr_payload(self.identity, addrs,
+                                                 int(args.get("ttl", 600)))}
+        if cmd == "pair_scan":
+            return self._pair_scan(args["qr_text"], bool(args.get("confirm", True)))
+        if cmd == "revoke":
+            return self._revoke(args["peer_fp"])
+        if cmd == "send":
+            return self._send(args)
+        if cmd == "approve":
+            job = store.get_job(args["job_id"])
+            if job is None:
+                return {"ok": False, "error": "job_not_found"}
+            store.update_job(job["job_id"], state="Queued", reason="approved_by_user",
+                             manual_approved=1, next_attempt_at=time.time())
+            store.log_event(job["job_id"], "approved_by_user", job["role"])
+            return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}
+        if cmd == "resolve_conflict":
+            return self._resolve_conflict(args)
+        if cmd == "cancel":
+            job = store.get_job(args["job_id"])
+            if job is None:
+                return {"ok": False, "error": "job_not_found"}
+            if job["state"] in ("Completed", "Cancelled", "Failed", "AbandonedSecurity"):
+                return {"ok": False, "error": f"job_already_{job['state']}"}
+            store.update_job(job["job_id"], state="Cancelled", reason="cancelled_by_user")
+            return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}
+        if cmd == "set_env":
+            for k in ("network_kind", "charging", "night_start", "night_end",
+                      "segment_size", "simulated_free_bytes", "segment_delay_ms",
+                      "internet_reachable"):
+                if args.get(k) is not None:
+                    store.set_setting(k, str(args[k]))
+            return {"ok": True, "env": store.env_dict()}
+        if cmd == "set_zero_cloud":
+            store.set_setting("zero_cloud", "1" if args.get("enabled") else "0")
+            return {"ok": True, "zero_cloud": store.get_setting("zero_cloud")}
+        if cmd == "set_relay":
+            for k in ("relay_policy", "rendezvous_enabled", "rendezvous_addr",
+                      "relay_enabled", "relay_addr", "relay_self_hosted"):
+                if args.get(k) is not None:
+                    store.set_setting(k, str(args[k]))
+            return {"ok": True}
+        if cmd == "set_beacon_targets":
+            store.set_setting("beacon_targets", json.dumps(args.get("targets") or []))
+            store.set_setting("lan_broadcast", str(args.get("lan_broadcast", "0")))
+            return {"ok": True, "targets": self._beacon_targets()}
+        if cmd == "set_peer_addr":
+            store.set_setting(f"manual_addr:{args['peer_fp']}", args["addr"])
+            peer = store.get_peer(args["peer_fp"])
+            if peer:
+                store.upsert_peer(peer["peer_fp"], peer["device_id"], peer["name"],
+                                  peer["pubkey_b64"], peer["cert_fp"],
+                                  last_addr=args["addr"])
+            return {"ok": True}
+        if cmd == "set_sim_free":
+            if args.get("bytes") is None:
+                store.set_setting("simulated_free_bytes", "")
+            else:
+                store.set_setting("simulated_free_bytes", str(int(args["bytes"])))
+            return {"ok": True}
+        if cmd == "set_segment_delay":
+            store.set_setting("segment_delay_ms", str(int(args.get("ms", 0))))
+            return {"ok": True}
+        if cmd == "notifications":
+            return {"ok": True,
+                    "notifications": store.list_notifications(bool(args.get("unread_only")))}
+        if cmd == "network_log":
+            return {"ok": True, "network_log": store.network_log(int(args.get("limit", 200)))}
+        if cmd == "discovery_log":
+            return {"ok": True, "discovery_log": store.discovery_log(args["job_id"])}
+        if cmd == "trust_events":
+            return {"ok": True, "trust_events": store.list_trust_events(args.get("peer_fp"))}
+        return {"ok": False, "error": f"unknown_command:{cmd}"}
+
+    # ---------------------------------------------------------- pairing
+    def _pair_scan(self, qr_text: str, confirm: bool) -> dict:
+        payload = idmod.parse_and_verify_qr(qr_text)
+        store = self.store
+        existing = store.get_peer(payload["fingerprint"])
+        if existing and existing["trust_level"] == "revoked":
+            return {"ok": False, "error": "peer_revoked"}
+        addr = (payload.get("addrs") or [None])[0]
+        if not addr:
+            return {"ok": False, "error": "no_address_in_qr"}
+        store.upsert_peer(payload["fingerprint"], payload["device_id"],
+                          payload["name"], payload["pubkey"], payload["fingerprint"],
+                          trust_level="limited", last_addr=addr)
+        conn = self._connect_tls(addr)
+        try:
+            reply = tx.client_hello(conn, self.identity, intent="pair")
+            if reply.get("type") != "hello_ok":
+                return {"ok": False, "error": f"hello_{reply.get('reason', reply.get('type'))}"}
+            # Pin: the TLS peer must be exactly the device the QR named.
+            if conn.peer_cert_fp != payload["fingerprint"]:
+                return {"ok": False, "error": "advertiser_fingerprint_mismatch"}
+            info = reply.get("info") or {}
+            if info.get("fingerprint") != payload["fingerprint"]:
+                return {"ok": False, "error": "advertiser_info_mismatch"}
+            conn.send({"type": "pair_confirm", "confirm": confirm,
+                       "tls_addr": self.tls_addr()})
+            ans, _ = conn.recv()
+            if ans.get("type") == "pair_ok":
+                if confirm:
+                    store.set_trust(payload["fingerprint"], "trusted",
+                                    "qr_pairing_mutual_confirm")
+                else:
+                    store.set_trust(payload["fingerprint"], "limited",
+                                    "qr_pairing_declined_by_scanner")
+                return {"ok": True, "peer_fingerprint": payload["fingerprint"],
+                        "trust": store.get_peer(payload["fingerprint"])["trust_level"]}
+            if ans.get("type") == "pair_declined":
+                store.set_trust(payload["fingerprint"], "limited",
+                                "qr_pairing_declined_by_advertiser")
+                return {"ok": True, "peer_fingerprint": payload["fingerprint"],
+                        "trust": "limited"}
+            return {"ok": False, "error": f"unexpected_pair_reply:{ans.get('type')}"}
+        finally:
+            conn.close()
+
+    # ---------------------------------------------------------- revoke/secure drop
+    def _revoke(self, peer_fp: str) -> dict:
+        store = self.store
+        peer = store.get_peer(peer_fp)
+        if peer is None:
+            return {"ok": False, "error": "peer_not_found"}
+        store.set_trust(peer_fp, "revoked", "user_revoked")
+        abandoned, dropped_temps = [], 0
+        for job in store.jobs_for_peer(peer_fp):
+            if job["state"] in ("Completed", "Cancelled", "Failed", "AbandonedSecurity"):
+                continue
+            manifest = store.load_manifest(job["manifest_hash"])
+            if job["role"] == "inbound" and manifest:
+                try:
+                    dest = Path(manifest["dest_dir"])
+                    resolutions = {}
+                    try:
+                        resolutions = json.loads(job.get("state_detail") or "{}").get("resolution", {})
+                    except Exception:
+                        pass
+                    from .transfer import effective_rel, TMP_SUFFIX
+                    for fi, f in enumerate(manifest["files"]):
+                        eff = effective_rel(f["rel_path"], resolutions.get(str(fi)), peer_fp)
+                        tmp = dest / (eff + TMP_SUFFIX)
+                        try:
+                            tmp.unlink()
+                            dropped_temps += 1
+                        except OSError:
+                            pass
+                except (OSError, ValueError, KeyError):
+                    pass
+            store.update_job(job["job_id"], state="AbandonedSecurity",
+                             reason="peer_revoked")
+            store.notify(job["job_id"], "security",
+                         "Device trust revoked. Its pending transfer was abandoned securely.")
+            store.secure_drop_job_rows(job["job_id"], job["manifest_hash"])
+            store.log_event(job["job_id"], "abandoned_security_revocation", "")
+            abandoned.append(job["job_id"])
+        store.wal_checkpoint_truncate()
+        return {"ok": True, "peer_fp": peer_fp, "jobs_abandoned": abandoned,
+                "temp_files_deleted": dropped_temps}
+
+    # ---------------------------------------------------------- send/resolve
+    def _send(self, args: dict) -> dict:
+        store = self.store
+        peer_fp = args["peer_fp"]
+        peer = store.get_peer(peer_fp)
+        if peer is None:
+            return {"ok": False, "error": "unknown_peer_needs_pairing"}
+        if peer["trust_level"] == "revoked":
+            return {"ok": False, "error": "peer_revoked"}
+        if peer["trust_level"] not in ("trusted", "limited"):
+            return {"ok": False, "error": "peer_not_trusted"}
+        segment_size = int(store.get_setting("segment_size", "65536") or 65536)
+        try:
+            manifest = build_manifest(self.identity, args["paths"],
+                                      args["dest_dir"], peer_fp, segment_size)
+        except TransferError as exc:
+            return {"ok": False, "error": str(exc)}
+        policy = args.get("policy", "when_available")
+        job = store.create_job(
+            job_id=manifest["job_id"], role="outbound", peer_fp=peer_fp,
+            peer_device_id=peer["device_id"], policy=policy,
+            priority=args.get("priority", "normal"), manifest=manifest,
+            segment_size=segment_size,
+            manual_approved=0 if policy == "manual_approval" else 1)
+        if policy == "manual_approval":
+            store.update_job(job["job_id"], state="WaitingForApproval",
+                             reason="manual_approval_required")
+            job = store.get_job(job["job_id"])
+        return {"ok": True, "job": self._job_view(job)}
+
+    def _resolve_conflict(self, args: dict) -> dict:
+        store = self.store
+        job = store.get_job(args["job_id"])
+        if job is None:
+            return {"ok": False, "error": "job_not_found"}
+        choice = args.get("choice", "keep_both")
+        if choice not in ("keep_both", "replace", "keep_existing"):
+            return {"ok": False, "error": "invalid_choice"}
+        file_idx = args.get("file_idx")
+        if job["role"] == "inbound":
+            out = self.receiver.resolve_conflict(job["job_id"], choice,
+                                                 int(file_idx) if file_idx is not None else None)
+            return {"ok": True, "resolution": out}
+        # Outbound: the sender carries the user's decision into the next
+        # session (receiver merges it before re-checking conflicts).
+        detail = {}
+        try:
+            detail = json.loads(job.get("state_detail") or "{}")
+        except Exception:
+            detail = {}
+        resolutions = detail.get("resolution", {})
+        conflict_files = detail.get("conflict_files") or []
+        manifest = store.load_manifest(job["manifest_hash"])
+        targets = [int(file_idx)] if file_idx is not None else \
+            [int(i) for i in conflict_files] or list(range(len(manifest["files"])))
+        for fi in targets:
+            resolutions[str(fi)] = choice
+        store.update_job(job["job_id"], state="Queued", reason="conflict_resolved_by_user",
+                         state_detail=json.dumps({"resolution": resolutions}),
+                         next_attempt_at=time.time())
+        store.log_event(job["job_id"], "conflict_resolved", f"choice={choice} files={targets}")
+        if choice == "keep_existing":
+            for fi in targets:
+                for seg in manifest["files"][fi]["segments"]:
+                    store.mark_chunk_verified(job["job_id"], fi, seg["idx"])
+        return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="wasl-daemon")
+    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--tls-port", type=int, default=22001)
+    ap.add_argument("--control-port", type=int, default=22002)
+    ap.add_argument("--discovery-port", type=int, default=22003)
+    ap.add_argument("--receive-root", default=None)
+    args = ap.parse_args(argv)
+    daemon = DeviceDaemon(args.data_dir, args.tls_port, args.control_port,
+                          args.discovery_port, args.receive_root)
+    daemon.start()
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        daemon.stop()
+
+
+if __name__ == "__main__":
+    main()

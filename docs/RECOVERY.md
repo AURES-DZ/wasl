@@ -23,6 +23,7 @@
 ## محطات مسجلة
 | محطة | العملية | commit | استعادة |
 |---|---|---|---|
-| M1 (2026-12-15) | git init محلي + هيكل §9 أصداف + .gitignore + هذه الخطة | (يُملأ بعد الcommit) | `git revert` للمحطة |
-| M2 | مخزون SQLite WAL + طابور سياسات + BLAKE3 + هوية/QR/ثقة | (يُملأ) | revert |
-| M3 | نقل ذري/استئناف + Orchestrator/Zero-Cloud + daemon + اختبارات OFF-1..10 | (يُملأ) | revert |
+| M1 (2026-12-15) | git init محلي + هيكل §9 أصداف + .gitignore + هذه الخطة | `505e38d` | `git revert` للمحطة |
+| M2 | مخزون SQLite WAL + طابور سياسات + BLAKE3 + هوية/QR/ثقة | `27cdeae` | revert |
+| M3 | نقل ذري/استئناف + Orchestrator/Zero-Cloud + daemon + اختبارات OFF-1..10 | `0d27d20` (WIP) ثم نهائي في git log | revert |
+| M3-بوابة | نتائج دفعات OFF الحرفية + إصلاح قياس Pause | في `OFF_TEST_RESULTS.md` | revert |

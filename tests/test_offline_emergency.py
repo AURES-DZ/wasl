@@ -440,10 +440,23 @@ class TestSupplementaryGates(unittest.TestCase):
             self.assertTrue(r.get("ok"), r)
             job = sim.a.wait_job(job_id, {"Paused"}, timeout=30)
             self.assertLess(job["done_bytes"], job["total_bytes"])
-            done_at_pause = job["done_bytes"]
+            # Pause takes effect at the next segment boundary: the segment
+            # already in flight when pause was requested may still land.
+            # Wait until the ENGINE itself records the pause, then freeze.
+            deadline = time.time() + 15
+            events = set()
+            while time.time() < deadline:
+                events = {e["event"] for e in sim.a.db(
+                    "SELECT event FROM job_events WHERE job_id=?", (job_id,))}
+                if "paused" in events:
+                    break
+                time.sleep(0.1)
+            self.assertIn("paused", events)
+            done_at_pause = sim.a.job(job_id)["done_bytes"]
+            self.assertLess(done_at_pause, job["total_bytes"])
             time.sleep(1.0)
             self.assertEqual(sim.a.job(job_id)["done_bytes"], done_at_pause,
-                             "paused job must not progress")
+                             "paused job must not progress once the engine paused it")
             acked_before = acked_segments(sim, job_id)
             sim.a.call("resume", {"job_id": job_id})
             sim.a.wait_job(job_id, {"Completed"}, timeout=120)

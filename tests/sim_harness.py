@@ -68,6 +68,7 @@ class Device:
              "--discovery-port", str(self.discovery_port),
              "--receive-root", str(self.receive_root)],
             cwd=str(REPO), stdout=log, stderr=subprocess.STDOUT)
+        log.close()  # child holds its own dup; parent copy must not linger
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:

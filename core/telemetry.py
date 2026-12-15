@@ -7,7 +7,9 @@ classified failure signatures, provider/result counters, queue depth,
 version and collection window. Excluded by construction: file names or
 paths (manifests are never read here), contents, peer identities or
 addresses, chunk hashes, and security-sensitive jobs/events
-(AbandonedSecurity jobs and trust_events are never aggregated).
+(AbandonedSecurity jobs, security-reason jobs such as hello_rejected/
+revoked, security-result counter rows, and trust_events are never
+aggregated — not as records, not as counters, not as signatures).
 
 Exports ride the same persistent store (role="telemetry" jobs whose
 manifests are encrypted at rest like file jobs) at low priority, on
@@ -76,14 +78,25 @@ _ERROR_CLASS = (
 )
 
 
+def is_security_reason(reason: str | None) -> bool:
+    """Sensitive security rejections are excluded from telemetry entirely
+    (REP-1): never as a record, never as a counter, never as a signature."""
+    if not reason:
+        return False
+    return ("revoked" in reason or reason.startswith("hello_rejected")
+            or "key_changed" in reason or "cert_fingerprint" in reason)
+
+
 def classify_error(reason: str | None) -> str:
     if not reason:
         return "none"
+    # Security first: a revoked/hello-rejected reason must never be
+    # relabelled by an earlier transport needle (e.g. segment_nack:revoked).
+    if is_security_reason(reason):
+        return "security_rejected"
     for needles, label in _ERROR_CLASS:
         if any(n in reason for n in needles):
             return label
-    if reason.startswith("hello_rejected") or "revoked" in reason:
-        return "security_rejected"
     return "other"
 
 
@@ -139,6 +152,8 @@ def aggregate(store, now: float | None = None) -> dict:
             continue
         if job["state"] == "AbandonedSecurity":
             continue  # sensitive: never aggregated
+        if is_security_reason(job.get("reason")):
+            continue  # security-rejected: excluded as record AND signature
         if float(job["updated_at"] or 0) < since:
             continue
         outcome = outcome_of(job["state"], job.get("reason"))
@@ -200,12 +215,19 @@ def aggregate(store, now: float | None = None) -> dict:
         },
         "discovery_counters": (
             [{"provider": r["provider"], "result_class": _result_class(r["result"]),
-              "count": r["n"]} for r in disc] if transfer_on else []),
+              "count": r["n"]} for r in disc
+             if not _is_security_result(r["result"])] if transfer_on else []),
         "network_counters": (
             [{"provider": r["provider"], "result_class": _result_class(r["result"]),
-              "count": r["n"]} for r in net] if transfer_on else []),
+              "count": r["n"]} for r in net
+             if not _is_security_result(r["result"])] if transfer_on else []),
     }
     return _truncate(payload)
+
+
+def _is_security_result(result: str) -> bool:
+    r = result or ""
+    return "revoked" in r or "security" in r or r.startswith("hello_rejected")
 
 
 def _result_class(result: str) -> str:

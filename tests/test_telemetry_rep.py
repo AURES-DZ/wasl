@@ -58,11 +58,25 @@ class TestAggregateUnit(unittest.TestCase):
         self._job("j-fail", "other.bin", state="Failed", reason="connection_lost")
         self._job("j-sec", "sec.bin", state="AbandonedSecurity",
                   reason="peer_revoked")
+        # Security-rejected (REP-1): excluded as record AND signature,
+        # including the segment_nack:revoked relabelling trap.
+        self._job("j-secrej1", "SEC_SENTINEL_A.bin", state="Failed",
+                  reason="hello_rejected:revoked")
+        self._job("j-secrej2", "SEC_SENTINEL_B.bin", state="Failed",
+                  reason="segment_nack:revoked")
+        self.store.log_discovery("j-ok", "lan", "revoked_rejected", "")
+        self.store.log_network("out", "127.0.0.1", 1, "lan", "revoked_rejected")
         payload = telem.aggregate(self.store, now=time.time())
         text = json.dumps(payload)
         self.assertNotIn("REP_SENTINEL_NAME", text)
+        self.assertNotIn("SEC_SENTINEL", text)
+        self.assertNotIn("security_rejected", text)
+        self.assertNotIn("revoked", text)
         self.assertNotIn("peer-secret-fp-value", text)
         self.assertNotIn("peer-device-secret", text)
+        for counter in (payload["discovery_counters"]
+                        + payload["network_counters"]):
+            self.assertNotEqual(counter["result_class"], "security_rejected")
         records = payload["tools"]["transfer"]["records"]
         self.assertEqual(len(records), 2, "security-abandoned job excluded")
         for rec in records:
@@ -127,19 +141,24 @@ class TestTelemetryDaemon(unittest.TestCase):
                 self.assertFalse(r["result"]["sent"])
                 self.assertEqual(r["result"]["reason"], "zero_cloud_disabled")
                 self._expect_no_connection(listener)
-                # Phase 2: Zero-Cloud off but every tool switch off.
-                sim.a.call("set_zero_cloud", {"enabled": False})
+                # Phase 2: every tool switch off FIRST (while Zero-Cloud
+                # still on, so the background scheduler cannot race an
+                # export), then Zero-Cloud off.
                 for tool in ("transfer", "sync", "git"):
                     sim.a.call("set_diagnostics", {"tool": tool, "value": False})
+                sim.a.call("set_zero_cloud", {"enabled": False})
                 r = sim.a.call("telemetry_export_now", {})
                 self.assertEqual(r["result"]["reason"], "diagnostics_keys_off")
                 self._expect_no_connection(listener)
                 # Phase 3: transfer switch on -> scheduled export over the
                 # persistent queue reaches the configured loopback addr.
+                # Either the control-triggered pass or the background
+                # scheduler pass may perform the single send (serialized
+                # by the telemetry lock + last-export marker); accept the
+                # one connection either way and require no second one.
                 sim.a.call("set_diagnostics", {"tool": "transfer", "value": True})
                 r = sim.a.call("telemetry_export_now", {})
-                self.assertTrue(r["result"]["sent"], r)
-                listener.settimeout(10)
+                listener.settimeout(15)
                 conn, _ = listener.accept()
                 data = b""
                 while not data.endswith(b"\n"):
@@ -152,6 +171,8 @@ class TestTelemetryDaemon(unittest.TestCase):
                 payload = json.loads(data.decode())
                 self.assertEqual(payload["schema"], "wasl-telemetry/1")
                 self.assertNotIn("REP_SENTINEL", data.decode())
+                self.assertNotIn("security_rejected", data.decode())
+                self.assertNotIn("revoked", data.decode())
                 recs = payload["tools"]["transfer"]["records"]
                 self.assertTrue(any(rec["progress_bucket"] == "complete"
                                     for rec in recs), recs)
@@ -175,7 +196,7 @@ class TestTelemetryDaemon(unittest.TestCase):
             dead_port = self._listener()
             dead_port[0].close()
             sim.a.call("set_telemetry", {
-                "addr": f"127.0.0.1:{dead_port[1]}", "ttl_hours": 0,
+                "addr": f"127.0.0.1:{dead_port[1]}", "ttl_hours": 0.001,
                 "policy": "wifi_only", "interval_hours": 0})
             sim.a.call("set_env", {"network_kind": "cellular"})
             r = sim.a.call("telemetry_export_now", {})
@@ -190,10 +211,16 @@ class TestTelemetryDaemon(unittest.TestCase):
             sim.a.wait_job(job_id, {"Completed"}, timeout=60)
             self.assertEqual(blake3_of(src),
                              blake3_of(sim.dest_dir() / "filefirst.bin"))
-            # TTL=0: next pass drops the expired export securely.
+            # TTL=3.6s: passes after expiry drop the export securely.
             sim.a.call("set_env", {"network_kind": "lan"})
-            r = sim.a.call("telemetry_export_now", {})
-            job = sim.a.job(pending[0]["job_id"])
+            job = None
+            deadline = time.time() + 25
+            while time.time() < deadline:
+                sim.a.call("telemetry_export_now", {})
+                job = sim.a.job(pending[0]["job_id"])
+                if job["state"] == "Cancelled":
+                    break
+                time.sleep(0.5)
             self.assertEqual(job["state"], "Cancelled")
             self.assertEqual(job["reason"], "telemetry_ttl_expired")
             self.assertEqual(sim.a.db(

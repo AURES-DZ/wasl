@@ -195,7 +195,8 @@ def run_beacon_listener(store, orchestrator, port, stop_evt):
                 continue
             orchestrator.note_beacon(msg, msg.get("addr", ""))
             peer = store.get_peer(msg["fingerprint"])
-            if peer and peer["trust_level"] in ("trusted", "limited"):
+            if peer and peer["trust_level"] in ("trusted", "limited") \
+                    and not store.get_setting(f"manual_addr:{msg['fingerprint']}"):
                 store.upsert_peer(msg["fingerprint"], msg["device_id"], msg["name"],
                                   peer["pubkey_b64"], peer["cert_fp"],
                                   last_addr=msg.get("addr"))

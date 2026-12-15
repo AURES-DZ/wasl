@@ -17,3 +17,8 @@
 
 ## المرحلة 0
 دراسة جدوى وتعارضات ومصفوفة قبول (قبل أي كود إنتاج): Iroh/QUIC وLocalSend/Syncthing موضوعيًا، قيود Android (خلفية/BLE/Wi-Fi Direct/أذونات) وسطح المكتب، نموذج تهديد الهوية والخزنة، وخارطة مراحل من §13 (Secure Transfer أولًا).
+
+## حالة التنفيذ (تحديث 2026-12-15)
+- بأمر مستخدم فوري، بدأ «تنفيذ وقيادة» قلب Secure Transfer للطوارئ (طابور دائم + نقل ذري قابل للاستئناف + اكتشاف مرتب + Zero-Cloud + استعادة) دون انتظار إغلاق بقية Phase 0 لهذا القلب فقط؛ بقية Phase 0 والمراحل اللاحقة مفتوحة، ولا إعلان اكتمال Phase 1.
+- المصادر: `docs/EMERGENCY_OFFLINE_PLAN.md` (بملحق الاعتماد G-1..G-7 + CORE-1..8 في BACKLOG)، `docs/ROADMAP.md`، `docs/BACKLOG.md`.
+- التفاصيل الصادقة بما نُفّذ وما لم يُنفّذ: `docs/IMPLEMENTATION_STATUS.md`؛ عقود التنفيذ: `docs/EXEC_ARCHITECTURE.md`؛ الاستعادة: `docs/RECOVERY.md`. المستودع محلي فقط بلا أي remote.

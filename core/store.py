@@ -32,13 +32,28 @@ POLICIES = ("immediately", "when_available", "wifi_only", "charging_only",
 PRIORITIES = ("urgent", "normal", "low")
 _PRIORITY_WEIGHT = {"urgent": 0, "normal": 1, "low": 2}
 TRUST_LEVELS = ("trusted", "limited", "unknown", "revoked")
-STATES = ("Queued", "Waiting", "WaitingForDevice", "WaitingForApproval",
-          "Transferring", "Verifying", "Interrupted", "StorageFull",
+STATES = ("Initializing", "Queued", "DiscoveringDevice", "Authenticating",
+          "Connecting", "NegotiatingTransport", "Transferring", "Paused",
+          "Waiting", "WaitingForDevice", "WaitingForApproval",
+          "Verifying", "Interrupted", "StorageFull",
           "Conflict", "Completed", "Failed", "AbandonedSecurity", "Cancelled")
+# Transient in-flight states a boot recovery must turn into Interrupted (CORE-4).
+TRANSIENT_STATES = ("Transferring", "Verifying", "DiscoveringDevice",
+                    "Authenticating", "Connecting", "NegotiatingTransport")
 # States a scheduler may (re)attempt, subject to policy eligibility.
-SCHEDULABLE = ("Queued", "Waiting", "WaitingForDevice", "Interrupted")
+# Transient in-flight states are included so a stuck attempt is retried,
+# never silently stranded; boot recovery still converts them visibly.
+SCHEDULABLE = ("Queued", "Waiting", "WaitingForDevice", "Interrupted",
+               "StorageFull") + TRANSIENT_STATES
 
 UI_LABELS = {
+    # Proposal ب§6 transfer-state names, persisted with a reason (CORE-4):
+    "Initializing": ("Initializing", "جارٍ التهيئة"),
+    "DiscoveringDevice": ("Discovering Device", "جارٍ اكتشاف الجهاز"),
+    "Authenticating": ("Authenticating", "جارٍ التحقق من الهوية"),
+    "Connecting": ("Connecting", "جارٍ الاتصال"),
+    "NegotiatingTransport": ("Negotiating Transport", "جارٍ التفاوض على قناة النقل"),
+    "Paused": ("Paused", "موقوف مؤقتًا"),
     "Queued": ("Queued", "في الطابور"),
     "Waiting": ("Waiting", "بانتظار"),
     "WaitingForDevice": ("Waiting for Device", "بانتظار الجهاز"),
@@ -498,11 +513,13 @@ class Store:
         """
         now = time.time()
         rows = self.conn.execute(
-            "SELECT job_id,state FROM jobs WHERE state IN ('Transferring','Verifying','Queued')"
+            "SELECT job_id,state FROM jobs WHERE state IN (%s,'Queued')"
+            % ",".join("?" * len(TRANSIENT_STATES)),
+            TRANSIENT_STATES,
         ).fetchall()
         interrupted = []
         for r in rows:
-            if r["state"] in ("Transferring", "Verifying"):
+            if r["state"] in TRANSIENT_STATES:
                 self.update_job(r["job_id"], state="Interrupted", reason="app_restart")
                 interrupted.append(r["job_id"])
             else:

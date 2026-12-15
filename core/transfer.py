@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import secrets
 import shutil
 import time
 import uuid
@@ -110,8 +111,15 @@ def build_manifest(identity, source_paths, dest_dir: str, peer_fp: str,
     if not files:
         raise TransferError("no regular files to send")
     files.sort(key=lambda f: f["rel_path"])
+    seen_folded = set()
+    for f in files:
+        key = f["rel_path"].casefold()
+        if key in seen_folded:
+            raise TransferError("case-insensitive path collision in source set")
+        seen_folded.add(key)
     manifest = {
         "version": 1, "kind": "files", "job_id": uuid.uuid4().hex,
+        "nonce": secrets.token_hex(16),
         "sender": {"device_id": identity.device_id, "name": identity.name,
                    "fingerprint": identity.fingerprint,
                    "pubkey": identity.public_key_b64},
@@ -141,9 +149,14 @@ def verify_received_manifest(manifest: dict, peer: dict) -> None:
     sig = base64.b64decode(manifest.get("signature", ""))
     if not idmod.verify_signature(peer["pubkey_b64"], mh.encode(), sig):
         raise TransferError("manifest signature invalid")
+    folded = set()
     for f in manifest["files"]:
         if not validate_rel_path(f["rel_path"]):
-            raise TransferError(f"unsafe rel_path in manifest: {f['rel_path']}")
+            raise TransferError("unsafe rel_path in manifest")
+        key = f["rel_path"].casefold()
+        if key in folded:
+            raise TransferError("case-insensitive path collision in manifest")
+        folded.add(key)
 
 
 def effective_rel(rel: str, choice: str | None, peer_fp: str) -> str:
@@ -175,13 +188,13 @@ class SenderEngine:
         if manifest is None:
             return self._fail(job_id, "Failed", "manifest_missing")
         # Source integrity vs the pinned manifest (size+mtime snapshot).
-        for f in manifest["files"]:
+        for fi_src, f in enumerate(manifest["files"]):
             p = Path(f["src_path"])
             if p.is_symlink() or not p.is_file() or p.stat().st_size != f["size"] \
                     or p.stat().st_mtime_ns != f["mtime_ns"]:
                 return self._fail(job_id, "Failed", "source_changed_since_manifest",
-                                  f["rel_path"])
-        self.store.update_job(job_id, state="Transferring", reason="", attempts_delta=1)
+                                  f"file_idx={fi_src}")
+        self.store.update_job(job_id, state="Connecting", reason="", attempts_delta=1)
         resolution = {}
         try:
             prev_detail = json.loads(job.get("state_detail") or "{}")
@@ -191,6 +204,7 @@ class SenderEngine:
         conn = None
         try:
             conn = self.connector(addr)
+            self.store.update_job(job_id, state="Authenticating", reason="")
             reply = client_hello(conn, self.identity)
             if reply.get("type") == "hello_reject":
                 why = reply.get("reason", "")
@@ -204,9 +218,14 @@ class SenderEngine:
                 if peer and peer["cert_fp"] and conn.peer_cert_fp != peer["cert_fp"] \
                         and conn.peer_cert_fp != peer["peer_fp"]:
                     return self._fail(job_id, "AbandonedSecurity", "cert_fingerprint_changed")
+            self.store.update_job(job_id, state="NegotiatingTransport", reason="")
             conn.send({"type": "session_init", "job_id": job_id,
                        "manifest": manifest, "resolution": resolution})
             state_hdr, _ = conn.recv()
+            if state_hdr.get("type") == "session_reject":
+                return self._fail(job_id, "AbandonedSecurity",
+                                  f"manifest_rejected:{state_hdr.get('reason','')}")
+            self.store.update_job(job_id, state="Transferring", reason="")
             if state_hdr.get("type") == "approval_required":
                 return self._fail(job_id, "Waiting", "awaiting_receiver_approval",
                                   state_hdr.get("inbound_job_id", ""))
@@ -252,6 +271,12 @@ class SenderEngine:
                     for seg in f["segments"]:
                         if seg["idx"] in verified.get(fi, set()):
                             continue
+                        _job_now = self.store.get_job(job_id)
+                        if _job_now is not None and _job_now["state"] == "Paused":
+                            self.store.update_job(job_id, state="Paused",
+                                                  reason="user_paused")
+                            self.store.log_event(job_id, "paused", "user_paused")
+                            return {"ok": False, "state": "Paused", "reason": "user_paused"}
                         _peer_now = self.store.get_peer(job["peer_fp"])
                         if _peer_now is not None and _peer_now["trust_level"] == "revoked":
                             self.store.notify(job_id, "security",
@@ -338,7 +363,8 @@ class ReceiverEngine:
         """Verified chunks whose temp bytes no longer hash correctly are reset."""
         resolutions = self._resolutions(self.store.get_job(job_id) or {})
         for fi, f in enumerate(manifest["files"]):
-            eff = effective_rel(f["rel_path"], resolutions.get(str(fi)), manifest["peer_fp"])
+            eff = effective_rel(f["rel_path"], resolutions.get(str(fi)),
+                                manifest["sender"]["fingerprint"])
             tmp = self._tmp_path(dest_dir, eff)
             verified = self.store.verified_segments(job_id, fi)
             bad = []
@@ -385,10 +411,29 @@ class ReceiverEngine:
         return {"job_id": job_id, "choice": choice, "resolutions": resolutions}
 
     # main session --------------------------------------------------
+    def _assert_inside(self, dest_dir: Path, path: Path) -> None:
+        dest_r = dest_dir.resolve()
+        resolved = path.resolve()
+        if resolved != dest_r and dest_r not in resolved.parents:
+            raise TransferError("destination path escapes receive root (symlink?)")
+
     def handle_session(self, conn: Conn, peer: dict, init: dict) -> None:
         manifest = init["manifest"]
-        dest_dir = self._dest_dir(manifest)
-        verify_received_manifest(manifest, peer)
+        try:
+            dest_dir = self._dest_dir(manifest)
+            verify_received_manifest(manifest, peer)
+            # CORE-1 binding: this manifest must be addressed to THIS device,
+            # carry its nonce, and be verified BEFORE any chunk is written.
+            if manifest.get("peer_fp") != self.identity.fingerprint:
+                raise TransferError("manifest addressed to a different device")
+            if not manifest.get("nonce"):
+                raise TransferError("manifest nonce missing")
+        except TransferError as exc:
+            try:
+                conn.send({"type": "session_reject", "reason": str(exc)})
+            except (ProtocolError, ConnectionError, OSError):
+                pass
+            return
         # Drop receiver-only fields irrelevant to verification of content:
         manifest_hash = self.store.manifest_hash_of(manifest)
         inbound = self._find_inbound(manifest_hash)
@@ -420,6 +465,8 @@ class ReceiverEngine:
             conn.send({"type": "approval_required", "inbound_job_id": inbound["job_id"]})
             return
         self._revalidate(inbound["job_id"], manifest, dest_dir)
+        self.store.log_event(inbound["job_id"], "session_resume",
+                             f"verified={self.store.chunk_counts(inbound['job_id'])}")
         dedup_files, conflict_files, skipped_files = [], [], []
         verified_map: dict[str, list[int]] = {}
         for fi, f in enumerate(manifest["files"]):
@@ -429,6 +476,7 @@ class ReceiverEngine:
                 continue
             eff = effective_rel(f["rel_path"], choice, peer["peer_fp"])
             final = self._final_path(dest_dir, eff)
+            self._assert_inside(dest_dir, final)
             if final.is_file() and not final.is_symlink() \
                     and final.stat().st_size == f["size"] and hash_file(final) == f["whole_blake3"]:
                 dedup_files.append(fi)
@@ -528,7 +576,8 @@ class ReceiverEngine:
         for fi, f in enumerate(manifest["files"]):
             if fi in dedup_files or fi in skipped_files:
                 continue
-            eff = effective_rel(f["rel_path"], resolutions.get(str(fi)), manifest["peer_fp"])
+            eff = effective_rel(f["rel_path"], resolutions.get(str(fi)),
+                                manifest["sender"]["fingerprint"])
             tmp = self._tmp_path(dest_dir, eff)
             final = self._final_path(dest_dir, eff)
             if not tmp.is_file() or hash_file(tmp) != f["whole_blake3"]:
@@ -544,6 +593,8 @@ class ReceiverEngine:
                 except OSError:
                     pass
                 return f"whole_file_verify_failed:{fi}"
+            self._assert_inside(dest_dir, tmp)
+            self._assert_inside(dest_dir, final)
             tmp_rel = eff + TMP_SUFFIX
             jid = self.store.journal_put(job_id, fi, eff, tmp_rel, "prepared")
             final.parent.mkdir(parents=True, exist_ok=True)

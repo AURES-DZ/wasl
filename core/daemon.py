@@ -21,7 +21,7 @@ from pathlib import Path
 from . import discovery as disc
 from . import identity as idmod
 from . import transport as tx
-from .store import Store, policy_eligibility
+from .store import SCHEDULABLE, Store, policy_eligibility
 from .transfer import (ReceiverEngine, SenderEngine, TransferError,
                        build_manifest, reconcile_rename_journals)
 
@@ -152,6 +152,9 @@ class DeviceDaemon:
             peer, error, hello, intent = tx.server_verify_hello(
                 conn, self.store, allow_pairing=True)
             if error is not None:
+                if hello and hello.get("fingerprint"):
+                    self.store.trust_event(hello["fingerprint"],
+                                           "hello_rejected", error)
                 return
             if intent == "pair":
                 conn.send({"type": "hello_ok", "info": tx.my_info(self.identity)})
@@ -216,8 +219,7 @@ class DeviceDaemon:
         env = self.store.env_dict()
         for job in self.store.schedulable_jobs("outbound"):
             fresh = self.store.get_job(job["job_id"])
-            if fresh is None or fresh["state"] not in (
-                    "Queued", "Waiting", "WaitingForDevice", "Interrupted"):
+            if fresh is None or fresh["state"] not in SCHEDULABLE:
                 continue
             if now < float(fresh["next_attempt_at"] or 0):
                 continue
@@ -234,8 +236,17 @@ class DeviceDaemon:
                                           reason="peer_revoked")
                 continue
             was_waiting = fresh["state"].startswith("Waiting")
+            if fresh["state"] != "DiscoveringDevice":
+                self.store.update_job(fresh["job_id"], state="DiscoveringDevice",
+                                      reason="discovery_orchestrator")
+                fresh = self.store.get_job(fresh["job_id"])
             result = self.orchestrator.resolve(fresh["peer_fp"], fresh["job_id"])
             if not result["ok"]:
+                cur = self.store.get_job(fresh["job_id"])
+                peer_now = self.store.get_peer(fresh["peer_fp"])
+                if cur is None or cur["state"] == "AbandonedSecurity" \
+                        or (peer_now and peer_now["trust_level"] == "revoked"):
+                    continue  # revocation won the race; never resurrect the job
                 if fresh["state"] != "WaitingForDevice":
                     self.store.log_event(fresh["job_id"], "waiting_for_device",
                                          result["attempts"][0]["result"] if result["attempts"] else "")
@@ -365,6 +376,25 @@ class DeviceDaemon:
             return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}
         if cmd == "resolve_conflict":
             return self._resolve_conflict(args)
+        if cmd == "pause":
+            job = store.get_job(args["job_id"])
+            if job is None:
+                return {"ok": False, "error": "job_not_found"}
+            if job["state"] in ("Completed", "Cancelled", "Failed", "AbandonedSecurity"):
+                return {"ok": False, "error": f"job_already_{job['state']}"}
+            store.update_job(job["job_id"], state="Paused", reason="user_paused")
+            store.log_event(job["job_id"], "pause_requested", "")
+            return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}
+        if cmd == "resume":
+            job = store.get_job(args["job_id"])
+            if job is None:
+                return {"ok": False, "error": "job_not_found"}
+            if job["state"] != "Paused":
+                return {"ok": False, "error": f"job_not_paused:{job['state']}"}
+            store.update_job(job["job_id"], state="Queued", reason="resumed_by_user",
+                             next_attempt_at=time.time())
+            store.log_event(job["job_id"], "resumed_by_user", "")
+            return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}
         if cmd == "cancel":
             job = store.get_job(args["job_id"])
             if job is None:

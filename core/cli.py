@@ -79,6 +79,12 @@ def main(argv=None) -> int:
     p = sub.add_parser("approve")
     p.add_argument("--job-id", required=True)
 
+    p = sub.add_parser("pause")
+    p.add_argument("--job-id", required=True)
+
+    p = sub.add_parser("resume")
+    p.add_argument("--job-id", required=True)
+
     p = sub.add_parser("resolve-conflict")
     p.add_argument("--job-id", required=True)
     p.add_argument("--choice", choices=["keep_both", "replace", "keep_existing"],
@@ -133,6 +139,8 @@ def main(argv=None) -> int:
         "notifications": ("notifications", {}),
         "job": ("job", {"job_id": args.job_id}),
         "approve": ("approve", {"job_id": args.job_id}),
+        "pause": ("pause", {"job_id": args.job_id}),
+        "resume": ("resume", {"job_id": args.job_id}),
         "network-log": ("network_log", {"limit": args.limit}),
         "discovery-log": ("discovery_log", {"job_id": args.job_id}),
     }

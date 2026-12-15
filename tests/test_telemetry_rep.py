@@ -20,9 +20,10 @@ from core.store import Store  # noqa: E402
 from sim_harness import SimulatedPair, blake3_of  # noqa: E402
 
 RECORD_KEYS = {
-    "tool", "task_ref", "dedupe_fingerprint", "job_kind", "policy",
-    "priority", "state_class", "attempts", "duration_bucket",
-    "size_bucket", "chunk_bucket", "error_signature", "progress_bucket",
+    "tool", "taskType", "outcome", "task_ref", "dedupe_fingerprint",
+    "job_kind", "policy", "priority", "state_class", "attempts",
+    "duration_bucket", "size_bucket", "chunk_bucket", "error_signature",
+    "progress_bucket",
 }
 
 
@@ -67,6 +68,10 @@ class TestAggregateUnit(unittest.TestCase):
         for rec in records:
             self.assertTrue(set(rec) <= RECORD_KEYS, set(rec) - RECORD_KEYS)
             self.assertEqual(len(rec["dedupe_fingerprint"]), 32)
+            self.assertIn(rec["taskType"], telem.TASK_TYPES)
+            self.assertIn(rec["outcome"], telem.OUTCOMES)
+        self.assertEqual(payload["clock_skew_tolerance_s"], 300)
+        self.assertEqual(telem.PAYLOAD_CAP_BYTES, 4096)
         sigs = {r["error_signature"] for r in records}
         self.assertIn("transport_interrupted", sigs)
         self.assertEqual(payload["schema"], "wasl-telemetry/1")

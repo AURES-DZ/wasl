@@ -19,6 +19,13 @@ Phone aggregator schema conformance is NOT VERIFIED in this slice: the
 schema file was not present in the local workspace when implemented
 (see docs/PHASE2_… handover notes in git history). The payload carries
 an explicit schema banner so a later pin can be checked field by field.
+
+Alignment pass (monitoring ticket): payload cap aligned DOWN to the
+central cap 4096B and clock-skew tolerance 300s carried in the payload
+header. taskType/outcome are emitted as closed WASL-side enumerations
+(see OUTCOMES) whose literal values are pending ratification against
+the schema file itself — recorded here as an explicit deviation for
+research acceptance, never as silent conformance.
 """
 from __future__ import annotations
 
@@ -29,7 +36,33 @@ import uuid
 
 SCHEMA = "wasl-telemetry/1"
 SCHEMA_VERSION = 1
-PAYLOAD_CAP_BYTES = 32768
+# Central aggregator cap (monitoring alignment ticket): WASL aligns to it.
+PAYLOAD_CAP_BYTES = 4096
+CLOCK_SKEW_TOLERANCE_S = 300
+# WASL-side closed enumerations pending ratification against the Phone
+# schema file (absent locally at alignment time — deviation documented,
+# conformance NOT VERIFIED):
+TASK_TYPES = ("transfer", "sync", "git")
+OUTCOMES = ("completed", "failed", "waiting", "interrupted",
+            "storage_full", "conflict", "cancelled", "in_progress")
+
+
+def outcome_of(state: str) -> str:
+    if state == "Completed":
+        return "completed"
+    if state == "Failed":
+        return "failed"
+    if state.startswith("Waiting"):
+        return "waiting"
+    if state == "Interrupted":
+        return "interrupted"
+    if state == "StorageFull":
+        return "storage_full"
+    if state == "Conflict":
+        return "conflict"
+    if state == "Cancelled":
+        return "cancelled"
+    return "in_progress"
 DEFAULT_TTL_HOURS = 24
 DEFAULT_WINDOW_HOURS = 6
 MAX_PENDING = 10
@@ -121,6 +154,8 @@ def aggregate(store, now: float | None = None) -> dict:
         ).hexdigest()[:32]
         records.append({
             "tool": "transfer",
+            "taskType": "transfer",
+            "outcome": outcome_of(job["state"]),
             "task_ref": task_ref,
             "dedupe_fingerprint": fp,
             "job_kind": job["role"],
@@ -150,6 +185,7 @@ def aggregate(store, now: float | None = None) -> dict:
     payload = {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
+        "clock_skew_tolerance_s": CLOCK_SKEW_TOLERANCE_S,
         "window_id": window_id,
         "window_hours": window_hours,
         "generated_at": int(now),

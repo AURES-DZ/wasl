@@ -20,7 +20,7 @@ from core.store import Store  # noqa: E402
 from sim_harness import SimulatedPair, blake3_of  # noqa: E402
 
 RECORD_KEYS = {
-    "tool", "taskType", "outcome", "task_ref", "dedupe_fingerprint",
+    "tool", "taskType", "outcome", "startedAt", "task_ref", "dedupe_fingerprint",
     "job_kind", "policy", "priority", "state_class", "attempts",
     "duration_bucket", "size_bucket", "chunk_bucket", "error_signature",
     "progress_bucket",
@@ -70,8 +70,19 @@ class TestAggregateUnit(unittest.TestCase):
             self.assertEqual(len(rec["dedupe_fingerprint"]), 32)
             self.assertIn(rec["taskType"], telem.TASK_TYPES)
             self.assertIn(rec["outcome"], telem.OUTCOMES)
-        self.assertEqual(payload["clock_skew_tolerance_s"], 300)
+            self.assertIsInstance(rec["startedAt"], int)
+            self.assertLessEqual(rec["startedAt"],
+                                 payload["generated_at"] + telem.CLOCK_SKEW_TOLERANCE_S)
+        self.assertNotIn("clock_skew_tolerance_s", payload)
+        self.assertEqual(telem.TASK_TYPES,
+                         ("build", "test", "deploy", "runtime", "sync", "other"))
+        self.assertEqual(telem.OUTCOMES, ("ok", "fail", "timeout"))
         self.assertEqual(telem.PAYLOAD_CAP_BYTES, 4096)
+        self.assertEqual(telem.validate_payload(payload), [])
+        tampered = json.loads(json.dumps(payload))
+        tampered["tools"]["transfer"]["records"][0]["outcome"] = "completed"
+        self.assertTrue(any("bad_outcome" in e
+                            for e in telem.validate_payload(tampered)))
         sigs = {r["error_signature"] for r in records}
         self.assertIn("transport_interrupted", sigs)
         self.assertEqual(payload["schema"], "wasl-telemetry/1")

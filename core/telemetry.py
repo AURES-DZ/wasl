@@ -21,11 +21,13 @@ schema file was not present in the local workspace when implemented
 an explicit schema banner so a later pin can be checked field by field.
 
 Alignment pass (monitoring ticket): payload cap aligned DOWN to the
-central cap 4096B and clock-skew tolerance 300s carried in the payload
-header. taskType/outcome are emitted as closed WASL-side enumerations
-(see OUTCOMES) whose literal values are pending ratification against
-the schema file itself — recorded here as an explicit deviation for
-research acceptance, never as silent conformance.
+central cap 4096B. Emission fix per research verdict: taskType/outcome
+use the CENTRAL literal enumerations (below) via the documented
+conversion map from internal WASL states; no clock-skew field is
+emitted — instead the 300s constraint is enforced on each record's
+startedAt at emission (clamped to generated_at+300, window-filtered)
+and checkable via validate_payload(). Full schema conformance remains
+NOT VERIFIED until a live transport proof against the aggregator.
 """
 from __future__ import annotations
 
@@ -39,30 +41,24 @@ SCHEMA_VERSION = 1
 # Central aggregator cap (monitoring alignment ticket): WASL aligns to it.
 PAYLOAD_CAP_BYTES = 4096
 CLOCK_SKEW_TOLERANCE_S = 300
-# WASL-side closed enumerations pending ratification against the Phone
-# schema file (absent locally at alignment time — deviation documented,
-# conformance NOT VERIFIED):
-TASK_TYPES = ("transfer", "sync", "git")
-OUTCOMES = ("completed", "failed", "waiting", "interrupted",
-            "storage_full", "conflict", "cancelled", "in_progress")
+# Central literal enumerations (research verdict): emission uses exactly
+# these values. Conversion map from internal WASL states (outcome_of):
+#   Completed -> ok | Failed -> fail (timeout when reason says timeout)
+# Non-terminal jobs (Waiting/Interrupted/StorageFull/Conflict/...) have
+# no central outcome yet and are NOT emitted as records — queue_depth in
+# the header still conveys pending work. WASL transfer activity is the
+# device runtime tool: taskType "runtime".
+TASK_TYPES = ("build", "test", "deploy", "runtime", "sync", "other")
+OUTCOMES = ("ok", "fail", "timeout")
 
 
-def outcome_of(state: str) -> str:
+def outcome_of(state: str, reason: str | None = None) -> str | None:
+    """Central outcome for a terminal WASL job state, else None (not emitted)."""
     if state == "Completed":
-        return "completed"
+        return "ok"
     if state == "Failed":
-        return "failed"
-    if state.startswith("Waiting"):
-        return "waiting"
-    if state == "Interrupted":
-        return "interrupted"
-    if state == "StorageFull":
-        return "storage_full"
-    if state == "Conflict":
-        return "conflict"
-    if state == "Cancelled":
-        return "cancelled"
-    return "in_progress"
+        return "timeout" if reason and "timeout" in reason else "fail"
+    return None
 DEFAULT_TTL_HOURS = 24
 DEFAULT_WINDOW_HOURS = 6
 MAX_PENDING = 10
@@ -145,6 +141,9 @@ def aggregate(store, now: float | None = None) -> dict:
             continue  # sensitive: never aggregated
         if float(job["updated_at"] or 0) < since:
             continue
+        outcome = outcome_of(job["state"], job.get("reason"))
+        if outcome is None:
+            continue  # non-terminal: no central outcome exists yet
         error_sig = classify_error(job.get("reason"))
         if job["state"] == "Failed" and error_sig == "none":
             error_sig = "other"
@@ -152,10 +151,15 @@ def aggregate(store, now: float | None = None) -> dict:
         fp = hashlib.sha256(
             f"transfer|{task_ref}|{error_sig}|v{SCHEMA_VERSION}|{window_id}".encode()
         ).hexdigest()[:32]
+        # startedAt skew constraint enforced at emission: a sender clock
+        # ahead of generated_at is clamped to generated_at+300s.
+        started_at = int(min(float(job["created_at"] or now),
+                             now + CLOCK_SKEW_TOLERANCE_S))
         records.append({
             "tool": "transfer",
-            "taskType": "transfer",
-            "outcome": outcome_of(job["state"]),
+            "taskType": "runtime",
+            "outcome": outcome,
+            "startedAt": started_at,
             "task_ref": task_ref,
             "dedupe_fingerprint": fp,
             "job_kind": job["role"],
@@ -185,7 +189,6 @@ def aggregate(store, now: float | None = None) -> dict:
     payload = {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
-        "clock_skew_tolerance_s": CLOCK_SKEW_TOLERANCE_S,
         "window_id": window_id,
         "window_hours": window_hours,
         "generated_at": int(now),
@@ -247,6 +250,32 @@ def _truncate(payload: dict) -> dict:
 
 def payload_bytes(payload: dict) -> bytes:
     return json.dumps(payload, sort_keys=True).encode()
+
+
+def validate_payload(payload: dict) -> list[str]:
+    """Schema-side checks an aggregator/reviewer can apply verbatim:
+    cap, central taskType/outcome enumerations, and the 300s startedAt
+    skew constraint (startedAt <= generated_at+300 and within window)."""
+    errors = []
+    if len(payload_bytes(payload)) > PAYLOAD_CAP_BYTES:
+        errors.append("payload_over_cap")
+    if "clock_skew_tolerance_s" in payload:
+        errors.append("skew_field_present")
+    generated_at = int(payload.get("generated_at") or 0)
+    window_s = int(float(payload.get("window_hours") or 6) * 3600)
+    for rec in payload.get("tools", {}).get("transfer", {}).get("records", []):
+        if rec.get("taskType") not in TASK_TYPES:
+            errors.append(f"bad_taskType:{rec.get('taskType')}")
+        if rec.get("outcome") not in OUTCOMES:
+            errors.append(f"bad_outcome:{rec.get('outcome')}")
+        started = rec.get("startedAt")
+        if not isinstance(started, int):
+            errors.append("startedAt_not_int")
+        elif started > generated_at + CLOCK_SKEW_TOLERANCE_S:
+            errors.append("startedAt_future_skew")
+        elif started < generated_at - window_s - CLOCK_SKEW_TOLERANCE_S:
+            errors.append("startedAt_before_window")
+    return errors
 
 
 def enqueue_export(store, payload: dict, now: float | None = None) -> dict | None:

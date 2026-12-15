@@ -1,0 +1,26 @@
+# WASL local-first repo: runtime data and secrets never enter git.
+.setting/
+logs/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+# Device runtime data (identities, keys, DBs, WAL) — created per-device under data/
+data/
+*.wasl-data/
+.wasl/
+devices-sim/
+# Transfer temporaries
+*.wasl-part
+*.wasl-tmp
+# Logs and test artifacts
+*.log
+test-results/
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+# Rust build (future core port)
+target/
+Cargo.lock

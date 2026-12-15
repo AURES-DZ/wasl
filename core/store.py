@@ -116,6 +116,9 @@ CREATE INDEX IF NOT EXISTS idx_chunks_job ON chunks(job_id, state);
 
 _DEFAULT_SETTINGS = {
     "zero_cloud": "1",
+    # Comparative-measurement prototype flag (Phase 2 spec): default off,
+    # behaviour unchanged unless an operator explicitly sets a candidate.
+    "measure_candidate": "off",
     "relay_policy": "forbidden",   # forbidden | self_only | ask
     "rendezvous_enabled": "0",
     "rendezvous_addr": "",

@@ -173,3 +173,28 @@ def open_quic_session(*args, **kwargs):  # pragma: no cover - Phase 1+ work
     raise NotImplementedError(
         "QUIC/Iroh transport is not implemented in the emergency-heart batch; "
         "the mTLS TCP fallback in this module is the supported transport here.")
+
+
+# ------------------------------------------------- measurement-candidate gate
+# Phase-2 prototype spec §1: one flag, default off; quinn/iroh are refused
+# at outbound-session start with a structured reason in the no-dependencies
+# stage. Never silently fall back to mTLS/TCP labelled as the candidate.
+MEASURE_CANDIDATES = ("off", "mtls-tcp", "quinn", "iroh")
+
+
+def validate_measure_candidate(value) -> bool:
+    return value in MEASURE_CANDIDATES
+
+
+def candidate_gate(value: str) -> str | None:
+    """Return refusal reason for an unimplemented candidate, else None.
+
+    Built on open_quic_session: its NotImplementedError becomes the
+    structured reason `candidate_not_implemented`.
+    """
+    if value in ("quinn", "iroh"):
+        try:
+            open_quic_session()
+        except NotImplementedError:
+            return "candidate_not_implemented"
+    return None

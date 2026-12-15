@@ -100,6 +100,13 @@ def main(argv=None) -> int:
     p = sub.add_parser("set-zero-cloud")
     p.add_argument("--enabled", choices=["on", "off"], default="on")
 
+    p = sub.add_parser("set-measure-candidate")
+    p.add_argument("--value", required=True,
+                   choices=["off", "mtls-tcp", "quinn", "iroh"])
+
+    p = sub.add_parser("measure-record")
+    p.add_argument("--record-file", required=True)
+
     p = sub.add_parser("set-relay")
     p.add_argument("--policy", default=None)
     p.add_argument("--rendezvous-enabled", dest="rendezvous_enabled", default=None)
@@ -180,6 +187,13 @@ def main(argv=None) -> int:
     if args.command == "set-zero-cloud":
         return _emit(control_call(args.control, "set_zero_cloud",
                                   {"enabled": args.enabled == "on"}))
+    if args.command == "set-measure-candidate":
+        return _emit(control_call(args.control, "set_measure_candidate",
+                                  {"value": args.value}))
+    if args.command == "measure-record":
+        record = json.loads(Path(args.record_file).read_text(encoding="utf-8"))
+        return _emit(control_call(args.control, "measure_record",
+                                  {"record": record}))
     if args.command == "set-relay":
         payload = {k: v for k, v in {
             "relay_policy": args.policy,

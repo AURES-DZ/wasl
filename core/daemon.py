@@ -248,6 +248,22 @@ class DeviceDaemon:
                     self.store.update_job(fresh["job_id"], state="AbandonedSecurity",
                                           reason="peer_revoked")
                 continue
+            # Measurement-candidate gate (prototype spec §1): refuse BEFORE
+            # any connection/discovery for unimplemented candidates; never
+            # silently fall back to mTLS/TCP labelled as the candidate.
+            _candidate = self.store.get_setting("measure_candidate", "off")
+            _gate = tx.candidate_gate(_candidate)
+            if _gate:
+                if not (fresh["state"] == "Waiting" and fresh["reason"] == _gate):
+                    self.store.update_job(
+                        fresh["job_id"], state="Waiting", reason=_gate,
+                        attempts_delta=1, next_attempt_at=now + 30)
+                    self.store.log_event(
+                        fresh["job_id"], "measure_refused",
+                        f"candidate={_candidate} reason={_gate}")
+                else:
+                    self.store.update_job(fresh["job_id"], next_attempt_at=now + 30)
+                continue
             was_waiting = fresh["state"].startswith("Waiting")
             if fresh["state"] != "DiscoveringDevice":
                 self.store.update_job(fresh["job_id"], state="DiscoveringDevice",
@@ -349,6 +365,7 @@ class DeviceDaemon:
                     "name": self.identity.name, "fingerprint": self.identity.fingerprint,
                     "fingerprint_grouped": idmod.group_fingerprint(self.identity.fingerprint),
                     "zero_cloud": store.get_setting("zero_cloud", "1"),
+                    "measure_candidate": store.get_setting("measure_candidate", "off"),
                     "relay_policy": store.get_setting("relay_policy", "forbidden"),
                     "network_kind": store.get_setting("network_kind"),
                     "internet_reachable": store.get_setting("internet_reachable"),
@@ -449,6 +466,16 @@ class DeviceDaemon:
         if cmd == "set_zero_cloud":
             store.set_setting("zero_cloud", "1" if args.get("enabled") else "0")
             return {"ok": True, "zero_cloud": store.get_setting("zero_cloud")}
+        if cmd == "set_measure_candidate":
+            value = args.get("value")
+            if not tx.validate_measure_candidate(value):
+                return {"ok": False, "error": "invalid_measure_candidate",
+                        "measure_candidate": store.get_setting("measure_candidate", "off")}
+            store.set_setting("measure_candidate", value)
+            store.log_event(None, "measure_candidate_set", f"value={value}")
+            return {"ok": True, "measure_candidate": store.get_setting("measure_candidate")}
+        if cmd == "measure_record":
+            return self._measure_record(args.get("record") or {})
         if cmd == "set_relay":
             for k in ("relay_policy", "rendezvous_enabled", "rendezvous_addr",
                       "relay_enabled", "relay_addr", "relay_self_hosted"):
@@ -486,6 +513,116 @@ class DeviceDaemon:
         if cmd == "trust_events":
             return {"ok": True, "trust_events": store.list_trust_events(args.get("peer_fp"))}
         return {"ok": False, "error": f"unknown_command:{cmd}"}
+
+    # ------------------------------------------------- measurement records
+    _MEASURE_FIELDS = {
+        "cell", "model", "oem", "os_build", "wasl_commit", "scenario", "run",
+        "candidate", "candidate_implemented", "transport_baseline", "network",
+        "verdict", "reason", "duration_s", "bytes_total", "segments_sent_total",
+        "segments_verified", "resent_verified", "resume_first_chunk_s",
+        "resume_complete_s", "discovery_s", "kill_proof", "cpu_pct",
+        "cpu_source", "ram_peak", "ram_source", "pct_start", "pct_end",
+        "pct_per_gib", "mah_per_gib", "temp_start_c", "temp_end_c",
+        "segment_delay_ms", "job_id",
+    }
+    _MEASURE_NETWORK_FIELDS = {"ap", "band", "rtt_ms", "nat_case"}
+    _MEASURE_KILL_FIELDS = {"done_bytes_at_kill", "total_bytes"}
+    _FORBIDDEN_KEY_PARTS = ("path", "secret", "serial", "fingerprint",
+                            "password", "private_key")
+
+    def _measure_scan_forbidden(self, node,top: bool = True):
+        """Return offending field name (no content) or None. Recursive."""
+        import re as _re
+        if isinstance(node, dict):
+            for k, v in node.items():
+                lk = str(k).lower()
+                if lk in ("src", "dest", "peer_fp", "peer_addr", "address",
+                          "ip", "ip_address", "content", "file_content",
+                          "token", "api_key", "dest_dir", "filename",
+                          "file_name", "file_path") \
+                        or any(p in lk for p in self._FORBIDDEN_KEY_PARTS):
+                    return str(k)
+                hit = self._measure_scan_forbidden(v, top=False)
+                if hit:
+                    return hit
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                hit = self._measure_scan_forbidden(item, top=False)
+                if hit:
+                    return hit
+        elif isinstance(node, str):
+            if _re.fullmatch(r"[0-9a-f]{64}", node.strip()) \
+                    or "PRIVATE KEY" in node or "private_key" in node:
+                return "<value>"
+        return None
+
+    def _measure_record(self, record: dict) -> dict:
+        store = self.store
+        job_id = record.get("job_id") if isinstance(record, dict) else None
+        bad = self._measure_scan_forbidden(record) if isinstance(record, dict) else "<record>"
+        if bad:
+            store.log_event(job_id if isinstance(job_id, str) else None,
+                            "measure_record_rejected", f"field={bad}")
+            return {"ok": False, "error": "measure_record_forbidden_field",
+                    "field": bad}
+        if not isinstance(record, dict):
+            return {"ok": False, "error": "measure_record_not_object"}
+        for k in record:
+            if k not in self._MEASURE_FIELDS:
+                store.log_event(job_id if isinstance(job_id, str) else None,
+                                "measure_record_rejected", f"field={k}")
+                return {"ok": False, "error": "measure_record_unknown_field",
+                        "field": str(k)}
+        for sub, allowed in (("network", self._MEASURE_NETWORK_FIELDS),
+                             ("kill_proof", self._MEASURE_KILL_FIELDS)):
+            sub_obj = record.get(sub)
+            if isinstance(sub_obj, dict):
+                for k in sub_obj:
+                    if k not in allowed:
+                        store.log_event(job_id if isinstance(job_id, str) else None,
+                                        "measure_record_rejected", f"field={k}")
+                        return {"ok": False, "error": "measure_record_unknown_field",
+                                "field": str(k)}
+            elif sub_obj is not None:
+                return {"ok": False, "error": f"measure_{sub}_not_object"}
+        candidate = record.get("candidate")
+        if candidate is not None and not tx.validate_measure_candidate(candidate):
+            return {"ok": False, "error": "invalid_measure_candidate"}
+        scenario = record.get("scenario")
+        if scenario is not None and scenario not in ("M1", "M2", "M3", "M4"):
+            return {"ok": False, "error": "invalid_measure_scenario"}
+        run_no = record.get("run")
+        if run_no is not None and not (isinstance(run_no, int) and 1 <= run_no <= 3):
+            return {"ok": False, "error": "invalid_measure_run"}
+        job = None
+        if job_id is not None:
+            job = store.get_job(job_id) if isinstance(job_id, str) else None
+            if job is None:
+                return {"ok": False, "error": "job_not_found"}
+        sanitized = {k: v for k, v in record.items() if k != "job_id"}
+        # Daemon-forced semantics: baseline + implemented flag derive from
+        # the candidate, never from operator assertion.
+        sanitized["transport_baseline"] = "mTLS/TCP"
+        sanitized["candidate_implemented"] = (candidate == "mtls-tcp")
+        if job is not None:
+            counts = store.chunk_counts(job["job_id"])
+            sanitized["bytes_total"] = job["total_bytes"]
+            sanitized["segments_sent_total"] = counts["segments_sent_total"]
+            sanitized["segments_verified"] = counts["chunks"].get("verified", 0)
+            sent = {}
+            for ev in store.job_events(job["job_id"]):
+                if ev["event"] == "segment_sent":
+                    sent[ev["detail"]] = sent.get(ev["detail"], 0) + 1
+            resent = 0
+            _mf = store.load_manifest(job["manifest_hash"]) or {}
+            for fi in range(len(_mf.get("files", []))):
+                for si in store.verified_segments(job["job_id"], fi):
+                    if sent.get(f"{fi}:{si}", 0) > 1:
+                        resent += 1
+            sanitized["resent_verified"] = resent
+        store.log_event(job["job_id"] if job else None, "measure_record",
+                        json.dumps(sanitized, sort_keys=True)[:4000])
+        return {"ok": True, "measure_record": sanitized}
 
     # ---------------------------------------------------------- pairing
     def _pair_scan(self, qr_text: str, confirm: bool) -> dict:

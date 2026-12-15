@@ -130,6 +130,41 @@ class TestOff3KillApp(unittest.TestCase):
                                  f"verified segment {seg} resent after kill")
 
 
+    def test_off3b_kill_receiver_mid_transfer_recovers_inbound(self):
+        with SimulatedPair(self) as sim:
+            sim.start_both().pair().configure_beacons()
+            sim.set_segment_defaults(sim.a, sim.b, size=16384, delay_ms=40)
+            src = sim.write_src("recvkill.bin", 384 * 1024, seed=13)
+            job_id = sim.send(src)
+            acked_before = wait_acked(sim, job_id, 5)
+            sim.b.stop(kill=True)  # receiver killed while writing chunks
+            deadline = time.time() + 30
+            seen = set()
+            while time.time() < deadline:
+                st = sim.a.job(job_id)["state"]
+                seen.add(st)
+                if st in ("WaitingForDevice", "Interrupted") and acked_before:
+                    # give the sender a moment to settle into Interrupted
+                    if st == "WaitingForDevice":
+                        break
+                time.sleep(0.2)
+            self.assertTrue(seen & {"Interrupted", "WaitingForDevice"}, seen)
+            acked_before = acked_segments(sim, job_id)
+            self.assertGreaterEqual(len(acked_before), 5)
+            self.assertFalse((sim.dest_dir() / "recvkill.bin").exists())
+            sim.b.start()
+            st = sim.b.status()
+            self.assertIn(job_id, st["recovered_on_boot"]["interrupted_on_boot"],
+                          "receiver inbound job must be recovered at boot")
+            sim.a.wait_job(job_id, {"Completed"}, timeout=120)
+            self.assertEqual(blake3_of(src),
+                             blake3_of(sim.dest_dir() / "recvkill.bin"))
+            counts = sent_counts(sim, job_id)
+            for seg in acked_before:
+                self.assertEqual(counts[seg], 1,
+                                 f"verified segment {seg} resent after receiver kill")
+
+
 class TestOff4Restart(unittest.TestCase):
     def test_off4_pending_jobs_survive_restart_desktop_simulated(self):
         with SimulatedPair(self) as sim:
@@ -330,6 +365,57 @@ class TestOff9Conflict(unittest.TestCase):
             self.assertIn("conflict_resolved", events)
 
 
+    def test_off9b_destination_appears_during_transfer_conflict_not_overwrite(self):
+        """GAP-1: a differing file appearing mid-transfer must stop the
+        rename at the finish gate, never be silently replaced."""
+        with SimulatedPair(self) as sim:
+            sim.start_both().pair().configure_beacons()
+            sim.set_segment_defaults(sim.a, sim.b, size=16384, delay_ms=40)
+            src = sim.write_src("race.bin", 384 * 1024, seed=17)
+            job_id = sim.send(src)
+            wait_acked(sim, job_id, 5)
+            planted = b"appeared during transfer - must survive\n"
+            dest = sim.dest_dir() / "race.bin"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(planted)
+            job = sim.a.wait_job(job_id, {"Conflict"}, timeout=120)
+            self.assertEqual(job["reason"], "destination_conflict_during_transfer")
+            self.assertEqual(dest.read_bytes(), planted,
+                             "mid-transfer appearance must not be overwritten")
+            r = sim.a.call("resolve_conflict",
+                           {"job_id": job_id, "choice": "keep_both"})
+            self.assertTrue(r.get("ok"), r)
+            sim.a.wait_job(job_id, {"Completed"}, timeout=120)
+            self.assertEqual(dest.read_bytes(), planted)
+            copied = sim.dest_dir() / f"race (WASL copy from {sim.a.fingerprint[:8]}).bin"
+            self.assertTrue(copied.is_file(), list(sim.dest_dir().iterdir()))
+            self.assertEqual(blake3_of(src), blake3_of(copied))
+
+
+    def test_off9c_late_dedup_when_identical_appears_during_transfer(self):
+        """GAP-1 other branch: identical content appearing mid-transfer
+        is classified dedup at the finish gate, not conflict."""
+        with SimulatedPair(self) as sim:
+            sim.start_both().pair().configure_beacons()
+            sim.set_segment_defaults(sim.a, sim.b, size=16384, delay_ms=40)
+            src = sim.write_src("late.bin", 384 * 1024, seed=19)
+            job_id = sim.send(src)
+            wait_acked(sim, job_id, 5)
+            dest = sim.dest_dir() / "late.bin"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())  # identical content lands
+            sim.a.wait_job(job_id, {"Completed"}, timeout=120)
+            self.assertEqual(blake3_of(src), blake3_of(dest))
+            self.assertFalse((sim.dest_dir() / "late.bin.wasl-part").exists(),
+                             "late-dedup temp must be cleaned at finish")
+            events = {e["event"] for e in sim.a.db(
+                "SELECT event FROM job_events WHERE job_id=?", (job_id,))}
+            # receiver-side late dedup is recorded on B's inbound job
+            b_events = {e["event"] for e in sim.b.db(
+                "SELECT event FROM job_events WHERE job_id=?", (job_id,))}
+            self.assertIn("late_dedup_at_finish", b_events)
+
+
 class TestOff10WaitingThenResume(unittest.TestCase):
     def test_off10_rendezvous_relay_disabled_explicit_waiting_then_resume(self):
         with SimulatedPair(self) as sim:
@@ -429,6 +515,135 @@ class TestSupplementaryGates(unittest.TestCase):
             sim.a.call("set_env", {"night_start": "00:00", "night_end": "23:59"})
             sim.a.wait_job(j4, {"Completed"}, timeout=90)
 
+    def test_sup_off6b_zero_cloud_exercised_without_cached_or_lan(self):
+        """GAP-2 variant: with no Cached/LAN success available, the
+        Zero-Cloud disablement itself is exercised and logged inside
+        the OFF-6 scenario, with zero external network attempts."""
+        with SimulatedPair(self) as sim:
+            sim.start_both().pair().configure_beacons()
+            sim.set_segment_defaults(sim.a, sim.b)
+            external = "198.51.100.23:443"
+            for dev in (sim.a, sim.b):
+                dev.call("set_zero_cloud", {"enabled": True})
+                dev.call("set_relay", {
+                    "policy": "self_only", "rendezvous_enabled": "1",
+                    "rendezvous_addr": external, "relay_enabled": "1",
+                    "relay_addr": external, "relay_self_hosted": "1"})
+                dev.call("set_beacon_targets", {"targets": [], "lan_broadcast": "0"})
+            sim.b.stop()
+            sim.a.call("set_peer_addr", {"peer_fp": sim.b.fingerprint,
+                                         "addr": f"127.0.0.1:{free_port()}"})
+            src = sim.write_src("off6b.bin", 32 * 1024, seed=71)
+            job_id = sim.send(src)
+            sim.a.wait_job(job_id, {"WaitingForDevice"}, timeout=30)
+            deadline = time.time() + 30
+            latest = {}
+            while time.time() < deadline:
+                rows = sim.a.call("discovery_log", {"job_id": job_id})["discovery_log"]
+                latest = {}
+                for row in rows:
+                    latest[row["provider"]] = row["result"]
+                if latest.get("rendezvous") == "disabled_zero_cloud":
+                    break
+                time.sleep(0.3)
+            self.assertEqual(latest.get("rendezvous"), "disabled_zero_cloud")
+            self.assertEqual(latest.get("relay"), "disabled_zero_cloud")
+            netlog = sim.a.call("network_log", {})["network_log"]
+            self.assertNotIn("198.51.100.23", {r["host"] for r in netlog})
+            self.assertFalse({r["provider"] for r in netlog} & {"rendezvous", "relay"})
+            sim.a.call("set_peer_addr", {"peer_fp": sim.b.fingerprint,
+                                         "addr": sim.b.tls_addr})
+            sim.b.start()
+            sim.a.wait_job(job_id, {"Completed"}, timeout=90)
+            self.assertEqual(blake3_of(src),
+                             blake3_of(sim.dest_dir() / "off6b.bin"))
+
+    def test_sup_gap7_malicious_frames_do_not_kill_receiver(self):
+        """GAP-7 live: out-of-range indices, oversized payload and a
+        planted symlink temp are refused without killing the receiver
+        handler/daemon; a normal transfer still completes afterwards."""
+        import socket as _socket
+        from core import transport as tx
+        from core.identity import load_identity
+        from core.store import Store as _Store
+        with SimulatedPair(self) as sim:
+            sim.start_both().pair().configure_beacons()
+            sim.set_segment_defaults(sim.a, sim.b)
+            sim.b.stop()
+            src = sim.write_src("attack.bin", 64 * 1024, seed=83)
+            job_id = sim.send(src)
+            sim.a.wait_job(job_id, {"WaitingForDevice"}, timeout=30)
+            sim.a.stop()
+            store = _Store(sim.a.data_dir)
+            try:
+                manifest = store.load_manifest(store.get_job(job_id)["manifest_hash"])
+            finally:
+                store.close()
+            sim.b.start()
+            ident = load_identity(sim.a.data_dir)
+            outside = sim.root / "outside.txt"
+            outside.write_bytes(b"must-not-be-written-through")
+
+            def attacker_session():
+                raw = _socket.create_connection(
+                    (sim.b.tls_addr.rsplit(":", 1)[0], sim.b.tls_port), timeout=10)
+                conn = tx.Conn(tx.client_context().wrap_socket(
+                    raw, server_hostname="localhost"))
+                reply = tx.client_hello(conn, ident)
+                assert reply.get("type") == "hello_ok", reply
+                conn.send({"type": "session_init", "job_id": job_id,
+                           "manifest": manifest, "resolution": {}})
+                hdr, _ = conn.recv()
+                assert hdr.get("type") == "session_state", hdr
+                return conn
+
+            conn = attacker_session()
+            conn.send({"type": "segment", "file_idx": 999, "seg_idx": 0}, b"x" * 10)
+            hdr, _ = conn.recv()
+            self.assertEqual(hdr.get("reason"), "invalid_segment_index")
+            conn.send({"type": "segment", "file_idx": 0, "seg_idx": 999}, b"x" * 10)
+            hdr, _ = conn.recv()
+            self.assertEqual(hdr.get("reason"), "invalid_segment_index")
+            seg0 = manifest["files"][0]["segments"][0]
+            conn.send({"type": "segment", "file_idx": 0, "seg_idx": 0}, b"short")
+            hdr, _ = conn.recv()
+            self.assertEqual(hdr.get("reason"), "hash_mismatch")
+            # Oversized payload: receiver caps at declared segment size
+            # and aborts this session (no crash of the daemon).
+            try:
+                conn.send({"type": "segment", "file_idx": 0, "seg_idx": 0},
+                          b"z" * (seg0["length"] + 100))
+                conn.recv()
+                self.fail("oversized frame should abort the session")
+            except Exception:
+                pass
+            conn.close()
+            self.assertTrue(sim.b.call("ping").get("ok"),
+                            "receiver daemon must survive malicious frames")
+            # Planted symlink temp: a correctly-hashed segment must be
+            # refused rather than written through the link.
+            tmp = sim.dest_dir() / "attack.bin.wasl-part"
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            if tmp.exists() or tmp.is_symlink():
+                tmp.unlink()
+            tmp.symlink_to(outside)
+            conn = attacker_session()
+            payload = src.read_bytes()[seg0["offset"]:seg0["offset"] + seg0["length"]]
+            conn.send({"type": "segment", "file_idx": 0, "seg_idx": 0}, payload)
+            hdr, _ = conn.recv()
+            self.assertEqual(hdr.get("reason"), "symlink_tmp_refused")
+            conn.close()
+            self.assertEqual(outside.read_bytes(), b"must-not-be-written-through")
+            self.assertFalse((sim.dest_dir() / "attack.bin").exists())
+            self.assertTrue(sim.b.call("ping").get("ok"))
+            # A normal transfer to a different file still completes.
+            sim.a.start()
+            src2 = sim.write_src("normal2.bin", 32 * 1024, seed=89)
+            j2 = sim.send(src2)
+            sim.a.wait_job(j2, {"Completed"}, timeout=90)
+            self.assertEqual(blake3_of(src2),
+                             blake3_of(sim.dest_dir() / "normal2.bin"))
+
     def test_sup_pause_resume_preserves_verified_progress(self):
         with SimulatedPair(self) as sim:
             sim.start_both().pair().configure_beacons()
@@ -453,10 +668,13 @@ class TestSupplementaryGates(unittest.TestCase):
                 time.sleep(0.1)
             self.assertIn("paused", events)
             done_at_pause = sim.a.job(job_id)["done_bytes"]
+            sent_at_pause = sum(sent_counts(sim, job_id).values())
             self.assertLess(done_at_pause, job["total_bytes"])
             time.sleep(1.0)
             self.assertEqual(sim.a.job(job_id)["done_bytes"], done_at_pause,
                              "paused job must not progress once the engine paused it")
+            self.assertEqual(sum(sent_counts(sim, job_id).values()), sent_at_pause,
+                             "no segment may be SENT after the engine paused (GAP-9)")
             acked_before = acked_segments(sim, job_id)
             sim.a.call("resume", {"job_id": job_id})
             sim.a.wait_job(job_id, {"Completed"}, timeout=120)

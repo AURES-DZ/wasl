@@ -226,6 +226,8 @@ class SenderEngine:
                 return self._fail(job_id, "AbandonedSecurity",
                                   f"manifest_rejected:{state_hdr.get('reason','')}")
             self.store.update_job(job_id, state="Transferring", reason="")
+            if state_hdr.get("type") == "paused":
+                return self._fail(job_id, "Waiting", "receiver_paused")
             if state_hdr.get("type") == "approval_required":
                 return self._fail(job_id, "Waiting", "awaiting_receiver_approval",
                                   state_hdr.get("inbound_job_id", ""))
@@ -272,9 +274,21 @@ class SenderEngine:
                         if seg["idx"] in verified.get(fi, set()):
                             continue
                         _job_now = self.store.get_job(job_id)
-                        if _job_now is not None and _job_now["state"] == "Paused":
+                        _pdetail = {}
+                        if _job_now is not None:
+                            try:
+                                _pdetail = json.loads(_job_now.get("state_detail") or "{}")
+                            except Exception:
+                                _pdetail = {}
+                        if _job_now is not None and (_job_now["state"] == "Paused"
+                                                     or _pdetail.get("pause_requested")):
+                            # GAP-9: Paused becomes visible only NOW, at the
+                            # segment boundary, when this worker actually
+                            # stops. The in-flight segment already landed.
+                            _pdetail.pop("pause_requested", None)
                             self.store.update_job(job_id, state="Paused",
-                                                  reason="user_paused")
+                                                  reason="user_paused",
+                                                  state_detail=json.dumps(_pdetail))
                             self.store.log_event(job_id, "paused", "user_paused")
                             return {"ok": False, "state": "Paused", "reason": "user_paused"}
                         _peer_now = self.store.get_peer(job["peer_fp"])
@@ -300,6 +314,13 @@ class SenderEngine:
             self.store.update_job(job_id, state="Verifying", reason="")
             conn.send({"type": "complete", "job_id": job_id})
             done_hdr, _ = conn.recv()
+            if done_hdr.get("type") == "complete_conflict":
+                detail = json.dumps({"conflict_files": done_hdr.get("conflict_files", []),
+                                     "resolution": resolution})
+                self.store.notify(job_id, "conflict",
+                                  "Conflict: destination changed during transfer. Choose a resolution.")
+                return self._fail(job_id, "Conflict",
+                                  "destination_conflict_during_transfer", detail)
             if done_hdr.get("type") == "complete_ok":
                 self.store.update_job(job_id, state="Completed", reason="",
                                       state_detail=json.dumps({"route": route}))
@@ -365,7 +386,16 @@ class ReceiverEngine:
         for fi, f in enumerate(manifest["files"]):
             eff = effective_rel(f["rel_path"], resolutions.get(str(fi)),
                                 manifest["sender"]["fingerprint"])
-            tmp = self._tmp_path(dest_dir, eff)
+            try:
+                tmp = self._tmp_path(dest_dir, eff)
+            except TransferError:
+                # Planted symlink temp escaping the destination: discard
+                # this file's verified claims instead of killing the session.
+                self.store.conn.execute(
+                    "UPDATE chunks SET state='pending' WHERE job_id=? AND file_idx=?",
+                    (job_id, fi))
+                self.store.log_event(job_id, "segments_reset", f"{fi}:tmp_escape")
+                continue
             verified = self.store.verified_segments(job_id, fi)
             bad = []
             for si in verified:
@@ -464,6 +494,9 @@ class ReceiverEngine:
                                   reason="limited_peer_approval_required")
             conn.send({"type": "approval_required", "inbound_job_id": inbound["job_id"]})
             return
+        if inbound["state"] == "Paused":
+            conn.send({"type": "paused", "inbound_job_id": inbound["job_id"]})
+            return
         self._revalidate(inbound["job_id"], manifest, dest_dir)
         self.store.log_event(inbound["job_id"], "session_resume",
                              f"verified={self.store.chunk_counts(inbound['job_id'])}")
@@ -525,17 +558,23 @@ class ReceiverEngine:
                    "conflict_files": [], "dedup_files": dedup_files,
                    "skipped_files": skipped_files, "verified": verified_map,
                    "resolutions": resolutions})
-        # Segment loop.
+        # Segment loop. Payloads are capped at the manifest's declared
+        # maximum segment length (GAP-7), indices are bounds-checked
+        # before any use, and a planted symlink temp is refused.
+        max_seg_len = max((s["length"] for f in manifest["files"] for s in f["segments"]),
+                          default=0)
         try:
             while True:
-                hdr, payload = conn.recv()
+                hdr, payload = conn.recv(max_payload=max_seg_len)
                 if hdr.get("type") == "complete":
                     err = self._finish_files(inbound, manifest, dest_dir, resolutions,
                                              dedup_files, skipped_files)
                     if err is None:
                         conn.send({"type": "complete_ok", "inbound_job_id": inbound["job_id"]})
+                    elif err[0] == "conflict":
+                        conn.send({"type": "complete_conflict", "conflict_files": err[1]})
                     else:
-                        conn.send({"type": "complete_error", "reason": err})
+                        conn.send({"type": "complete_error", "reason": err[1]})
                     return
                 if hdr.get("type") != "segment":
                     conn.send({"type": "segment_nack", "reason": "unexpected_frame"})
@@ -546,13 +585,40 @@ class ReceiverEngine:
                         or _job_now is None or _job_now["state"] == "AbandonedSecurity":
                     conn.send({"type": "segment_nack", "reason": "revoked"})
                     return
-                fi, si = int(hdr["file_idx"]), int(hdr["seg_idx"])
+                _detail = {}
+                try:
+                    _detail = json.loads(_job_now.get("state_detail") or "{}")
+                except Exception:
+                    _detail = {}
+                if _job_now["state"] == "Paused" or _detail.get("pause_requested"):
+                    _nd = {k: v for k, v in _detail.items() if k != "pause_requested"}
+                    self.store.update_job(inbound["job_id"], state="Paused",
+                                          reason="user_paused",
+                                          state_detail=json.dumps(_nd))
+                    self.store.log_event(inbound["job_id"], "paused", "user_paused")
+                    conn.send({"type": "segment_nack", "reason": "paused"})
+                    return
+                try:
+                    fi, si = int(hdr["file_idx"]), int(hdr["seg_idx"])
+                except (KeyError, TypeError, ValueError):
+                    conn.send({"type": "segment_nack", "reason": "invalid_segment_index"})
+                    continue
+                if not (0 <= fi < len(manifest["files"])):
+                    conn.send({"type": "segment_nack", "reason": "invalid_segment_index"})
+                    continue
                 f = manifest["files"][fi]
-                seg = f["segments"][si]
+                seg_map = {s["idx"]: s for s in f["segments"]}
+                if si not in seg_map:
+                    conn.send({"type": "segment_nack", "reason": "invalid_segment_index"})
+                    continue
+                seg = seg_map[si]
                 if len(payload) != seg["length"] or blake3_hex(payload) != seg["blake3"]:
                     conn.send({"type": "segment_nack", "seg_idx": si, "reason": "hash_mismatch"})
                     continue
                 eff = effective_rel(f["rel_path"], resolutions.get(str(fi)), peer["peer_fp"])
+                if (dest_dir / (eff + TMP_SUFFIX)).is_symlink():
+                    conn.send({"type": "segment_nack", "reason": "symlink_tmp_refused"})
+                    return
                 tmp = self._tmp_path(dest_dir, eff)
                 tmp.parent.mkdir(parents=True, exist_ok=True)
                 mode = "r+b" if tmp.exists() else "w+b"
@@ -573,13 +639,67 @@ class ReceiverEngine:
     def _finish_files(self, inbound, manifest, dest_dir, resolutions, dedup_files, skipped_files):
         job_id = inbound["job_id"]
         self.store.update_job(job_id, state="Verifying", reason="")
+        # GAP-1 preflight (CORE-6): the destination may have changed
+        # DURING the transfer. Re-classify every file immediately before
+        # any rename: matching content becomes dedup, differing content
+        # becomes Conflict (never a silent replace) unless the user
+        # explicitly resolved that file with `replace`.
+        late_dedup: set[int] = set()
+        conflicts: list[int] = []
         for fi, f in enumerate(manifest["files"]):
             if fi in dedup_files or fi in skipped_files:
                 continue
             eff = effective_rel(f["rel_path"], resolutions.get(str(fi)),
                                 manifest["sender"]["fingerprint"])
-            tmp = self._tmp_path(dest_dir, eff)
             final = self._final_path(dest_dir, eff)
+            self._assert_inside(dest_dir, final)
+            if final.exists():
+                if final.is_file() and not final.is_symlink() \
+                        and final.stat().st_size == f["size"] \
+                        and hash_file(final) == f["whole_blake3"]:
+                    late_dedup.add(fi)
+                elif resolutions.get(str(fi)) != "replace":
+                    conflicts.append(fi)
+        if conflicts:
+            detail = json.dumps({"conflict_files": conflicts, "resolution": resolutions})
+            self.store.update_job(job_id, state="Conflict",
+                                  reason="destination_conflict_during_transfer",
+                                  state_detail=detail)
+            self.store.log_event(job_id, "conflict_at_finish", f"files={conflicts}")
+            self.store.notify(job_id, "conflict",
+                              "Conflict: destination changed during transfer. Resolve to continue.")
+            return ("conflict", conflicts)
+        for fi in late_dedup:
+            for seg in manifest["files"][fi]["segments"]:
+                self.store.mark_chunk_verified(job_id, fi, seg["idx"])
+        for fi, f in enumerate(manifest["files"]):
+            if fi in dedup_files or fi in skipped_files:
+                continue
+            eff = effective_rel(f["rel_path"], resolutions.get(str(fi)),
+                                manifest["sender"]["fingerprint"])
+            try:
+                tmp = self._tmp_path(dest_dir, eff)
+            except TransferError:
+                # Symlink temp escaping destination: reset this file and
+                # remove only the link itself (never its target).
+                self.store.conn.execute(
+                    "UPDATE chunks SET state='pending' WHERE job_id=? AND file_idx=?",
+                    (job_id, fi))
+                self.store.update_job(job_id, state="Interrupted",
+                                      reason="symlink_tmp_refused")
+                try:
+                    (dest_dir / (eff + TMP_SUFFIX)).unlink()
+                except OSError:
+                    pass
+                return ("verify_failed", "symlink_tmp_refused")
+            final = self._final_path(dest_dir, eff)
+            if fi in late_dedup:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                self.store.log_event(job_id, "late_dedup_at_finish", f"{fi}")
+                continue
             if not tmp.is_file() or hash_file(tmp) != f["whole_blake3"]:
                 # Corrupt/missing temp: reset only this file's chunks, keep others.
                 self.store.conn.execute(
@@ -592,7 +712,7 @@ class ReceiverEngine:
                     tmp.unlink()
                 except OSError:
                     pass
-                return f"whole_file_verify_failed:{fi}"
+                return ("verify_failed", f"whole_file_verify_failed:{fi}")
             self._assert_inside(dest_dir, tmp)
             self._assert_inside(dest_dir, final)
             tmp_rel = eff + TMP_SUFFIX
@@ -631,6 +751,26 @@ def reconcile_rename_journals(store, receiver: ReceiverEngine) -> dict:
         if final.is_file() and hash_file(final) == f["whole_blake3"]:
             store.journal_set_state(entry["id"], "done")
             continue
+        if final.exists() and not (final.is_file() and hash_file(final) == f["whole_blake3"]):
+            # GAP-1 at boot: a differing file appeared before the rename
+            # could run. Never replace it silently; park as Conflict and
+            # keep the temp for a keep_both/replace resolution.
+            job_detail = {}
+            try:
+                job_detail = json.loads(job.get("state_detail") or "{}")
+            except Exception:
+                job_detail = {}
+            choice = (job_detail.get("resolution") or {}).get(str(fi))
+            if choice != "replace":
+                detail = json.dumps({"conflict_files": [fi],
+                                     "resolution": job_detail.get("resolution", {})})
+                store.update_job(job["job_id"], state="Conflict",
+                                 reason="destination_conflict_at_reconcile",
+                                 state_detail=detail)
+                store.journal_set_state(entry["id"], "done")
+                store.log_event(job["job_id"], "conflict_at_reconcile", f"{fi}")
+                summary["failed"] += 1
+                continue
         if tmp.is_file() and hash_file(tmp) == f["whole_blake3"]:
             final.parent.mkdir(parents=True, exist_ok=True)
             os.replace(tmp, final)

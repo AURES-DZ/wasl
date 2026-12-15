@@ -21,7 +21,7 @@ from pathlib import Path
 from . import discovery as disc
 from . import identity as idmod
 from . import transport as tx
-from .store import SCHEDULABLE, Store, policy_eligibility
+from .store import SCHEDULABLE, TRANSIENT_STATES, Store, policy_eligibility
 from .transfer import (ReceiverEngine, SenderEngine, TransferError,
                        build_manifest, reconcile_rename_journals)
 
@@ -190,7 +190,7 @@ class DeviceDaemon:
             if hdr.get("type") == "session_init":
                 self.receiver.handle_session(conn, self.store.get_peer(peer["peer_fp"]), hdr)
         except (ssl.SSLError, OSError, tx.ProtocolError, TransferError, KeyError,
-                ValueError, json.JSONDecodeError):
+                ValueError, IndexError, json.JSONDecodeError):
             # A failed/foreign connection must never take the daemon down.
             # Errors here carry no secrets; details stay in the audit tables.
             return
@@ -222,6 +222,19 @@ class DeviceDaemon:
             if fresh is None or fresh["state"] not in SCHEDULABLE:
                 continue
             if now < float(fresh["next_attempt_at"] or 0):
+                continue
+            _detail = {}
+            try:
+                _detail = json.loads(fresh.get("state_detail") or "{}")
+            except Exception:
+                _detail = {}
+            if _detail.get("pause_requested"):
+                # Idle worker (between attempts): Paused is honest now.
+                _detail.pop("pause_requested", None)
+                self.store.update_job(fresh["job_id"], state="Paused",
+                                      reason="user_paused",
+                                      state_detail=json.dumps(_detail))
+                self.store.log_event(fresh["job_id"], "paused", "user_paused")
                 continue
             eligible, reason = policy_eligibility(fresh, env, datetime.now())
             if not eligible:
@@ -382,8 +395,24 @@ class DeviceDaemon:
                 return {"ok": False, "error": "job_not_found"}
             if job["state"] in ("Completed", "Cancelled", "Failed", "AbandonedSecurity"):
                 return {"ok": False, "error": f"job_already_{job['state']}"}
-            store.update_job(job["job_id"], state="Paused", reason="user_paused")
+            detail = {}
+            try:
+                detail = json.loads(job.get("state_detail") or "{}")
+            except Exception:
+                detail = {}
+            detail["pause_requested"] = True
             store.log_event(job["job_id"], "pause_requested", "")
+            if job["state"] in TRANSIENT_STATES:
+                # GAP-9: an active worker owns this job. Store the request
+                # WITHOUT publishing Paused; the worker publishes Paused
+                # only at the segment boundary where it actually stops.
+                store.update_job(job["job_id"], reason="pause_requested",
+                                 state_detail=json.dumps(detail))
+            else:
+                detail.pop("pause_requested", None)
+                store.update_job(job["job_id"], state="Paused", reason="user_paused",
+                                 state_detail=json.dumps(detail))
+                store.log_event(job["job_id"], "paused", "user_paused")
             return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}
         if cmd == "resume":
             job = store.get_job(args["job_id"])
@@ -391,7 +420,14 @@ class DeviceDaemon:
                 return {"ok": False, "error": "job_not_found"}
             if job["state"] != "Paused":
                 return {"ok": False, "error": f"job_not_paused:{job['state']}"}
+            detail = {}
+            try:
+                detail = json.loads(job.get("state_detail") or "{}")
+            except Exception:
+                detail = {}
+            detail.pop("pause_requested", None)
             store.update_job(job["job_id"], state="Queued", reason="resumed_by_user",
+                             state_detail=json.dumps(detail),
                              next_attempt_at=time.time())
             store.log_event(job["job_id"], "resumed_by_user", "")
             return {"ok": True, "job": self._job_view(store.get_job(job["job_id"]))}

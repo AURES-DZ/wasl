@@ -68,6 +68,26 @@ class TestRenameJournalReconcile(unittest.TestCase):
         self.assertEqual(summary2["reconciled"], 0)
         self.assertEqual(final.read_bytes(), content)
 
+    def test_reconcile_conflict_when_final_appeared_differing(self):
+        """GAP-1 at boot: a differing final appeared before the journaled
+        rename could run -> Conflict, final preserved, temp kept."""
+        fi = self._file_idx("good.bin")
+        content = (self.dir / "src" / "good.bin").read_bytes()
+        tmp = self.recv_root / ("good.bin" + TMP_SUFFIX)
+        tmp.write_bytes(content)
+        final = self.recv_root / "good.bin"
+        final.write_bytes(b"appeared before reboot - local version")
+        self.store.journal_put(self.job["job_id"], fi, "good.bin",
+                               "good.bin" + TMP_SUFFIX, "prepared")
+        summary = reconcile_rename_journals(self.store, self.receiver)
+        self.assertEqual(summary["failed"], 1, summary)
+        self.assertEqual(final.read_bytes(),
+                         b"appeared before reboot - local version")
+        self.assertTrue(tmp.exists(), "temp kept for keep_both resolution")
+        job = self.store.get_job(self.job["job_id"])
+        self.assertEqual(job["state"], "Conflict")
+        self.assertEqual(self.store.journal_open(), [])
+
     def test_corrupt_temp_at_rename_never_produces_final(self):
         fi = self._file_idx("bad.bin")
         tmp = self.recv_root / ("bad.bin" + TMP_SUFFIX)

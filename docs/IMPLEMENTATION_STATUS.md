@@ -7,7 +7,7 @@
 |---|---|---|---|
 | M1 | git init محلي بلا remote + هيكل §9 أصداف + .gitignore + RECOVERY | `505e38d` | — |
 | M2 | SQLite WAL + طابور سياسات §7 + identity/QR/ثقة + BLAKE3 نقي + daemon اقتران/نقل (smoke) | `27cdeae` | smoke حي: اقتران متبادل + نقل 200KB بتطابق BLAKE3 |
-| M3 | نقل ذري/استئناف + Orchestrator/Zero-Cloud + استعادة إقلاع/قتل + حالات §6 + اختبارات OFF-1..10 + CORE-1..8 | `0d27d20` (WIP) + لاحق نهائي في git log | دفعات A–G: OFF-1,2,3,5,6,7,8,9,10 PASS؛ OFF-4 سطح مكتب PASS وأندرويد **NOT VERIFIED**؛ SUP حية 5/5 (انظر OFF_TEST_RESULTS.md) |
+| M3 | نقل ذري/استئناف + Orchestrator/Zero-Cloud + استعادة إقلاع/قتل + حالات §6 + اختبارات OFF-1..10 + CORE-1..8 | `0d27d20` (WIP) + `2f15612` + دفعة إصلاح GAP لاحقة في git log | دفعات A–G ثم إعادة متأثرات R-A..R-E: OFF-1,2,3,5,6,7,8,9,10 PASS؛ OFF-4 سطح مكتب PASS وأندرويد **NOT VERIFIED**؛ SUP حية + إصلاحات GAP-1/6/7/9 وOFF-6b خضراء (انظر OFF_TEST_RESULTS.md) — الادعاء بانتظار حكم البحث الختامي |
 
 ## ما هو منفّذ فعلًا في القلب
 - **المخزون (1):** SQLite WAL + `synchronous=FULL`؛ جداول jobs/chunks/peers/trust_events (+manifests/notifications/discovery/network/journal)؛

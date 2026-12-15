@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import discovery as disc
 from . import identity as idmod
+from . import telemetry as telem
 from . import transport as tx
 from .store import SCHEDULABLE, TRANSIENT_STATES, Store, policy_eligibility
 from .transfer import (ReceiverEngine, SenderEngine, TransferError,
@@ -59,6 +60,7 @@ class DeviceDaemon:
         # runs on long-lived workers fed by queues.
         self._tls_queue: queue.Queue = queue.Queue(maxsize=64)
         self._control_queue: queue.Queue = queue.Queue(maxsize=64)
+        self._telemetry_lock = threading.Lock()
 
     # ---------------------------------------------------------- transport
     def tls_addr(self) -> str:
@@ -207,16 +209,21 @@ class DeviceDaemon:
     def _scheduler_loop(self):
         while not self._stop.is_set():
             try:
-                self._schedule_once()
+                attempted = self._schedule_once()
+                if not attempted:
+                    # File transfers always go first (REP-2: telemetry
+                    # never blocks file jobs).
+                    self._telemetry_once()
             except Exception:
                 # Scheduler must survive any single job/platform failure;
                 # job states remain the source of truth on disk.
                 pass
             self._stop.wait(0.3)
 
-    def _schedule_once(self):
+    def _schedule_once(self) -> bool:
         now = time.time()
         env = self.store.env_dict()
+        attempted = False
         for job in self.store.schedulable_jobs("outbound"):
             fresh = self.store.get_job(job["job_id"])
             if fresh is None or fresh["state"] not in SCHEDULABLE:
@@ -288,7 +295,87 @@ class DeviceDaemon:
             if was_waiting:
                 self.store.notify(fresh["job_id"], "peer_available",
                                   "The awaited device is available. View Pending Tasks.")
+            attempted = True
             self.sender.run_job(fresh, result["addr"], result["route"])
+        return attempted
+
+    # ---------------------------------------------------------- telemetry (REP)
+    def _telemetry_once(self) -> dict:
+        # Serialize scheduler vs control-triggered passes: concurrent
+        # passes could otherwise both enqueue+send duplicate exports.
+        with self._telemetry_lock:
+            return self._telemetry_once_locked()
+
+    def _telemetry_once_locked(self) -> dict:
+        """One scheduled diagnostics pass: TTL sweep, enqueue if due, send.
+
+        Never runs ahead of file transfers (caller checks attempted).
+        Zero-Cloud disables entirely, overriding per-tool switches.
+        """
+        store = self.store
+        now = time.time()
+        # TTL sweep: expired pending exports are dropped securely.
+        for job in telem.pending_telemetry_jobs(store):
+            manifest = store.load_manifest(job["manifest_hash"]) or {}
+            expires = float(manifest.get("expires_at") or 0)
+            if expires and now > expires:
+                store.update_job(job["job_id"], state="Cancelled",
+                                 reason="telemetry_ttl_expired")
+                store.log_event(job["job_id"], "telemetry_ttl_dropped", "")
+                store.secure_drop_job_rows(job["job_id"], job["manifest_hash"])
+        if store.get_setting("zero_cloud", "1") == "1":
+            return {"sent": False, "reason": "zero_cloud_disabled"}
+        if not telem.any_tool_effective(store):
+            return {"sent": False, "reason": "diagnostics_keys_off"}
+        addr = store.get_setting("telemetry_addr", "")
+        if not addr:
+            return {"sent": False, "reason": "aggregator_not_configured"}
+        pending = telem.pending_telemetry_jobs(store)
+        if not pending:
+            interval_h = float(store.get_setting("telemetry_interval_hours", "6") or 6)
+            last = float(store.get_setting("telemetry_last_export_at", "0") or 0)
+            if last and now - last < interval_h * 3600:
+                return {"sent": False, "reason": "export_not_due"}
+            payload = telem.aggregate(store, now)
+            job = telem.enqueue_export(store, payload, now)
+            if job is None:
+                return {"sent": False, "reason": "telemetry_dropped_full"}
+            pending = [job]
+        job = pending[0]
+        eligible, reason = policy_eligibility(job, store.env_dict(), datetime.now())
+        if not eligible:
+            store.update_job(job["job_id"], state="Waiting", reason=reason,
+                             next_attempt_at=now + 30)
+            return {"sent": False, "reason": reason, "job_id": job["job_id"]}
+        manifest = store.load_manifest(job["manifest_hash"]) or {}
+        payload = manifest.get("payload") or {}
+        raw = telem.payload_bytes(payload)
+        if len(raw) > telem.PAYLOAD_CAP_BYTES:
+            store.update_job(job["job_id"], state="Cancelled",
+                             reason="telemetry_payload_over_cap")
+            store.log_event(job["job_id"], "telemetry_dropped_over_cap",
+                            f"bytes={len(raw)}")
+            store.secure_drop_job_rows(job["job_id"], job["manifest_hash"])
+            return {"sent": False, "reason": "telemetry_payload_over_cap"}
+        store.update_job(job["job_id"], state="Transferring", reason="")
+        host, port = addr.rsplit(":", 1)
+        try:
+            with socket.create_connection((host, int(port)), timeout=5) as sock:
+                sock.sendall(raw + b"\n")
+        except (OSError, ValueError) as exc:
+            store.update_job(job["job_id"], state="Interrupted",
+                             reason="aggregator_unreachable",
+                             next_attempt_at=now + 60)
+            store.log_event(job["job_id"], "telemetry_send_failed",
+                            f"error_class={type(exc).__name__}")
+            return {"sent": False, "reason": "aggregator_unreachable",
+                    "job_id": job["job_id"]}
+        store.update_job(job["job_id"], state="Completed", reason="")
+        store.set_setting("telemetry_last_export_at", str(now))
+        store.log_event(job["job_id"], "telemetry_sent", f"bytes={len(raw)}")
+        store.log_network("out", host, int(port), "telemetry", "connected")
+        return {"sent": True, "reason": "exported", "job_id": job["job_id"],
+                "bytes": len(raw)}
 
     # ---------------------------------------------------------- control plane
     def _control_loop(self):
@@ -366,6 +453,14 @@ class DeviceDaemon:
                     "fingerprint_grouped": idmod.group_fingerprint(self.identity.fingerprint),
                     "zero_cloud": store.get_setting("zero_cloud", "1"),
                     "measure_candidate": store.get_setting("measure_candidate", "off"),
+                    "telemetry": {
+                        "diag": {t: telem.tool_effective(store, t) for t in telem.TOOLS},
+                        "zero_cloud_blocks": store.get_setting("zero_cloud", "1") == "1",
+                        "addr_configured": bool(store.get_setting("telemetry_addr", "")),
+                        "pending": len(telem.pending_telemetry_jobs(store)),
+                        "last_export_at": store.get_setting("telemetry_last_export_at", "0"),
+                        "payload_cap_bytes": telem.PAYLOAD_CAP_BYTES,
+                    },
                     "relay_policy": store.get_setting("relay_policy", "forbidden"),
                     "network_kind": store.get_setting("network_kind"),
                     "internet_reachable": store.get_setting("internet_reachable"),
@@ -466,6 +561,32 @@ class DeviceDaemon:
         if cmd == "set_zero_cloud":
             store.set_setting("zero_cloud", "1" if args.get("enabled") else "0")
             return {"ok": True, "zero_cloud": store.get_setting("zero_cloud")}
+        if cmd == "set_diagnostics":
+            tool = args.get("tool")
+            if tool not in telem.TOOLS:
+                return {"ok": False, "error": "invalid_diagnostics_tool"}
+            value = args.get("value")
+            if value not in (True, False, "1", "0", 1, 0):
+                return {"ok": False, "error": "invalid_diagnostics_value"}
+            store.set_setting(f"diag_{tool}", "1" if value in (True, "1", 1) else "0")
+            return {"ok": True, "tool": tool,
+                    "effective": telem.tool_effective(store, tool),
+                    "zero_cloud_blocks": store.get_setting("zero_cloud", "1") == "1"}
+        if cmd == "set_telemetry":
+            policy = args.get("policy")
+            if policy is not None and policy not in telem.REP_POLICIES:
+                return {"ok": False, "error": "invalid_telemetry_policy"}
+            for k in ("addr", "ttl_hours", "window_hours", "interval_hours"):
+                if args.get(k) is not None:
+                    key = {"addr": "telemetry_addr", "ttl_hours": "telemetry_ttl_hours",
+                           "window_hours": "telemetry_window_hours",
+                           "interval_hours": "telemetry_interval_hours"}[k]
+                    store.set_setting(key, str(args[k]))
+            if policy is not None:
+                store.set_setting("telemetry_policy", policy)
+            return {"ok": True}
+        if cmd == "telemetry_export_now":
+            return {"ok": True, "result": self._telemetry_once()}
         if cmd == "set_measure_candidate":
             value = args.get("value")
             if not tx.validate_measure_candidate(value):

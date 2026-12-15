@@ -107,6 +107,21 @@ def main(argv=None) -> int:
     p = sub.add_parser("measure-record")
     p.add_argument("--record-file", required=True)
 
+    p = sub.add_parser("set-diagnostics")
+    p.add_argument("--tool", required=True, choices=["transfer", "sync", "git"])
+    p.add_argument("--on", dest="enabled", action="store_true")
+    p.add_argument("--off", dest="enabled", action="store_false")
+
+    p = sub.add_parser("set-telemetry")
+    p.add_argument("--addr", default=None)
+    p.add_argument("--policy", default=None,
+                   choices=["when_available", "wifi_only", "charging_only"])
+    p.add_argument("--ttl-hours", dest="ttl_hours", default=None)
+    p.add_argument("--window-hours", dest="window_hours", default=None)
+    p.add_argument("--interval-hours", dest="interval_hours", default=None)
+
+    sub.add_parser("telemetry-export-now")
+
     p = sub.add_parser("set-relay")
     p.add_argument("--policy", default=None)
     p.add_argument("--rendezvous-enabled", dest="rendezvous_enabled", default=None)
@@ -190,6 +205,17 @@ def main(argv=None) -> int:
     if args.command == "set-measure-candidate":
         return _emit(control_call(args.control, "set_measure_candidate",
                                   {"value": args.value}))
+    if args.command == "set-diagnostics":
+        return _emit(control_call(args.control, "set_diagnostics",
+                                  {"tool": args.tool, "value": args.enabled}))
+    if args.command == "set-telemetry":
+        payload = {k: v for k, v in {
+            "addr": args.addr, "policy": args.policy, "ttl_hours": args.ttl_hours,
+            "window_hours": args.window_hours,
+            "interval_hours": args.interval_hours}.items() if v is not None}
+        return _emit(control_call(args.control, "set_telemetry", payload))
+    if args.command == "telemetry-export-now":
+        return _emit(control_call(args.control, "telemetry_export_now", {}))
     if args.command == "measure-record":
         record = json.loads(Path(args.record_file).read_text(encoding="utf-8"))
         return _emit(control_call(args.control, "measure_record",

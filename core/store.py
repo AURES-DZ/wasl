@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -119,6 +120,17 @@ _DEFAULT_SETTINGS = {
     # Comparative-measurement prototype flag (Phase 2 spec): default off,
     # behaviour unchanged unless an operator explicitly sets a candidate.
     "measure_candidate": "off",
+    # Diagnostics telemetry (REP-1..3): per-tool switches + export config.
+    # Zero-Cloud overrides all switches; no aggregator address by default.
+    "diag_transfer": "1",
+    "diag_sync": "1",
+    "diag_git": "1",
+    "telemetry_addr": "",
+    "telemetry_policy": "when_available",
+    "telemetry_ttl_hours": "24",
+    "telemetry_window_hours": "6",
+    "telemetry_interval_hours": "6",
+    "telemetry_last_export_at": "0",
     "relay_policy": "forbidden",   # forbidden | self_only | ask
     "rendezvous_enabled": "0",
     "rendezvous_addr": "",
@@ -163,20 +175,42 @@ def policy_eligibility(job: dict, env: dict, now_dt: datetime) -> tuple[bool, st
 
 
 class Store:
+    # Thread-local connections: a single shared sqlite3 connection used
+    # concurrently from scheduler/control/TLS threads intermittently
+    # raised InterfaceError ("bad parameter or other API misuse") under
+    # polling load. WAL is designed for multi-connection access, so each
+    # thread gets its own connection (busy_timeout serializes writers).
+    @property
+    def conn(self):
+        c = getattr(self._tls, "conn", None)
+        if c is None:
+            c = self._new_conn()
+            self._tls.conn = c
+        return c
+
+    @conn.setter
+    def conn(self, value):
+        self._tls.conn = value
+
+    def _new_conn(self):
+        c = sqlite3.connect(str(self.db_path), timeout=30,
+                            check_same_thread=False,
+                            isolation_level=None)  # explicit txns
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=FULL")
+        c.execute("PRAGMA foreign_keys=ON")
+        c.execute("PRAGMA busy_timeout=30000")
+        return c
+
     def __init__(self, data_dir: str | Path):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.data_dir, 0o700)
         self.db_path = self.data_dir / "wasl.db"
+        self._tls = threading.local()
         self._storage_key = self._load_or_create_storage_key()
-        self.conn = sqlite3.connect(str(self.db_path), timeout=30,
-                                    check_same_thread=False,
-                                    isolation_level=None)  # explicit txns
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=FULL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA busy_timeout=30000")
+        self.conn = self._new_conn()
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:

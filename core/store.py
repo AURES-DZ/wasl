@@ -131,6 +131,7 @@ _DEFAULT_SETTINGS = {
     "telemetry_window_hours": "6",
     "telemetry_interval_hours": "6",
     "telemetry_last_export_at": "0",
+    "telemetry_seq": "0",  # v1 flat-report seq high-water mark (RA-2)
     "relay_policy": "forbidden",   # forbidden | self_only | ask
     "rendezvous_enabled": "0",
     "rendezvous_addr": "",

@@ -30,6 +30,18 @@ emitted — instead the 300s constraint is enforced on each record's
 startedAt at emission (clamped to generated_at+300, window-filtered)
 and checkable via validate_payload(). Full schema conformance remains
 NOT VERIFIED until a live transport proof against the aggregator.
+
+F1 batch (research RA-2): emit_v1_reports() flattens terminal records
+to central v1 reports at the export boundary ONLY (internal envelope
+and the socket transport are unchanged): exactly the central allowlist
+fields, startedAt in MILLISECONDS with the same 300s skew constraint,
+durationMs = job lifetime (created_at->updated_at, documented here as
+lifetime, NOT wire-transfer duration; true duration is a P2-A physical
+measurement), and a persistent per-store seq (telemetry_seq setting).
+StorageFull/Conflict are resting states (space/user decision), never
+emitted as reports; aggregate() counts them in the internal header
+(pending_storage_full/pending_conflict) instead. Full conformance
+remains NOT VERIFIED until a live gateway transport proof.
 """
 from __future__ import annotations
 
@@ -52,6 +64,18 @@ CLOCK_SKEW_TOLERANCE_S = 300
 # device runtime tool: taskType "runtime".
 TASK_TYPES = ("build", "test", "deploy", "runtime", "sync", "other")
 OUTCOMES = ("ok", "fail", "timeout")
+CLOCK_SKEW_TOLERANCE_MS = CLOCK_SKEW_TOLERANCE_S * 1000
+DURATION_MS_MAX = 86_400_000
+# Central v1 flat-report allowlist (RA-2): a report carries exactly
+# these fields, no more. version derives from the single product
+# version source (core.__version__), major.minor only ("0.1").
+from core import __version__ as _CORE_VERSION  # noqa: E402
+
+PRODUCT_VERSION = ".".join(str(_CORE_VERSION).split(".")[:2])
+V1_FIELDS = ("v", "toolId", "projectId", "taskType", "startedAt",
+             "durationMs", "outcome", "errorCode", "errorSignature",
+             "queueDepth", "version", "seq")
+V1_FIELD_SET = frozenset(V1_FIELDS)
 
 
 def outcome_of(state: str, reason: str | None = None) -> str | None:
@@ -146,6 +170,10 @@ def aggregate(store, now: float | None = None) -> dict:
     window_id = int(now // window_s) if window_s > 0 else 0
     since = now - window_s
     records = []
+    # Resting states counted in the internal header only (F1 ruling):
+    # never emitted as records/reports (no central outcome exists).
+    pending_storage_full = 0
+    pending_conflict = 0
     jobs = store.list_jobs()
     for job in jobs:
         if job["role"] == "telemetry":
@@ -155,6 +183,12 @@ def aggregate(store, now: float | None = None) -> dict:
         if is_security_reason(job.get("reason")):
             continue  # security-rejected: excluded as record AND signature
         if float(job["updated_at"] or 0) < since:
+            continue
+        if job["state"] == "StorageFull":
+            pending_storage_full += 1
+            continue
+        if job["state"] == "Conflict":
+            pending_conflict += 1
             continue
         outcome = outcome_of(job["state"], job.get("reason"))
         if outcome is None:
@@ -170,6 +204,11 @@ def aggregate(store, now: float | None = None) -> dict:
         # ahead of generated_at is clamped to generated_at+300s.
         started_at = int(min(float(job["created_at"] or now),
                              now + CLOCK_SKEW_TOLERANCE_S))
+        # Job-lifetime duration (created -> last update), clamped to the
+        # central v1 range. NOT a wire-transfer duration.
+        duration_ms = int(max(
+            0.0, float(job["updated_at"] or 0) - float(job["created_at"] or 0)) * 1000)
+        duration_ms = min(duration_ms, DURATION_MS_MAX)
         records.append({
             "tool": "transfer",
             "taskType": "runtime",
@@ -182,6 +221,7 @@ def aggregate(store, now: float | None = None) -> dict:
             "priority": job["priority"],
             "state_class": job["state"],
             "attempts": job["attempts"],
+            "duration_ms": duration_ms,
             "duration_bucket": duration_bucket(
                 max(0.0, float(job["updated_at"] or 0) - float(job["created_at"] or 0))),
             "size_bucket": size_bucket(int(job["total_bytes"] or 0)),
@@ -208,6 +248,8 @@ def aggregate(store, now: float | None = None) -> dict:
         "window_hours": window_hours,
         "generated_at": int(now),
         "queue_depth": len(store.schedulable_jobs("outbound")),
+        "pending_storage_full": pending_storage_full,
+        "pending_conflict": pending_conflict,
         "tools": {
             "transfer": {"records": records if transfer_on else []},
             "sync": {"records": []},
@@ -297,6 +339,124 @@ def validate_payload(payload: dict) -> list[str]:
             errors.append("startedAt_future_skew")
         elif started < generated_at - window_s - CLOCK_SKEW_TOLERANCE_S:
             errors.append("startedAt_before_window")
+    if "v1_reports" in payload:
+        errors.extend(validate_v1_reports(payload.get("v1_reports"),
+                                          generated_at=generated_at))
+    return errors
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def emit_v1_reports(payload: dict, store=None) -> list[dict]:
+    """Flatten terminal internal records to central v1 reports (RA-2).
+
+    Pure conversion from the internal envelope, with ONE store
+    interaction: seq allocation. When a store is given, seq continues
+    from the persistent telemetry_seq high-water mark and the new mark
+    is written back, so seq is strictly increasing per store and
+    survives reopen. Without a store, seq starts at 1 for this call
+    (validation/preview use only). startedAt is emitted in
+    milliseconds (internal seconds value x1000, already skew-clamped
+    at aggregation; clamped again here at the boundary)."""
+    generated_at = int(payload.get("generated_at") or 0)
+    queue_depth = int(payload.get("queue_depth") or 0)
+    seq = 0
+    if store is not None:
+        try:
+            seq = int(store.get_setting("telemetry_seq", "0") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+    reports = []
+    for rec in payload.get("tools", {}).get("transfer", {}).get("records", []):
+        seq += 1
+        error_sig = str(rec.get("error_signature") or "none")[:64]
+        started_s = rec.get("startedAt")
+        if isinstance(started_s, (int, float)) and not isinstance(started_s, bool):
+            started_ms = int(started_s) * 1000
+        else:
+            started_ms = generated_at * 1000
+        if generated_at:
+            started_ms = min(started_ms,
+                             generated_at * 1000 + CLOCK_SKEW_TOLERANCE_MS)
+        duration_ms = rec.get("duration_ms")
+        if not _is_int(duration_ms):
+            duration_ms = 0
+        reports.append({
+            "v": 1,
+            "toolId": "wasl",
+            "projectId": "wasl",
+            "taskType": rec.get("taskType", "runtime"),
+            "startedAt": started_ms,
+            "durationMs": max(0, min(duration_ms, DURATION_MS_MAX)),
+            "outcome": rec.get("outcome"),
+            "errorCode": error_sig,
+            "errorSignature": error_sig,
+            "queueDepth": queue_depth,
+            "version": PRODUCT_VERSION,
+            "seq": seq,
+        })
+    if store is not None and reports:
+        store.set_setting("telemetry_seq", str(seq))
+    return reports
+
+
+def validate_v1_reports(reports, generated_at=None) -> list[str]:
+    """Central v1 checks: exactly the allowlist fields (required, no
+    unknown), central enumerations, per-report cap 4096, startedAt
+    skew <=300000ms vs generated_at, durationMs in 0..86400000, and
+    strictly increasing seq (duplicate/regressing rejected)."""
+    errors = []
+    prev_seq = 0
+    for i, rep in enumerate(reports or []):
+        tag = f"report[{i}]"
+        if not isinstance(rep, dict):
+            errors.append(f"{tag}_not_object")
+            continue
+        for missing in sorted(V1_FIELD_SET - set(rep)):
+            errors.append(f"{tag}_missing:{missing}")
+        for unknown in sorted(set(rep) - V1_FIELD_SET):
+            errors.append(f"{tag}_unknown:{unknown}")
+        if len(json.dumps(rep, sort_keys=True).encode()) > PAYLOAD_CAP_BYTES:
+            errors.append(f"{tag}_over_cap")
+        if rep.get("v") != 1:
+            errors.append(f"{tag}_bad_v")
+        if rep.get("toolId") != "wasl":
+            errors.append(f"{tag}_bad_toolId")
+        if rep.get("projectId") != "wasl":
+            errors.append(f"{tag}_bad_projectId")
+        if rep.get("taskType") not in TASK_TYPES:
+            errors.append(f"{tag}_bad_taskType:{rep.get('taskType')}")
+        if rep.get("outcome") not in OUTCOMES:
+            errors.append(f"{tag}_bad_outcome:{rep.get('outcome')}")
+        started = rep.get("startedAt")
+        if not _is_int(started):
+            errors.append(f"{tag}_startedAt_not_int")
+        elif started < 0:
+            errors.append(f"{tag}_startedAt_negative")
+        elif (generated_at is not None
+              and started > int(generated_at) * 1000 + CLOCK_SKEW_TOLERANCE_MS):
+            errors.append(f"{tag}_startedAt_future_skew")
+        duration = rep.get("durationMs")
+        if not _is_int(duration) or duration < 0 or duration > DURATION_MS_MAX:
+            errors.append(f"{tag}_durationMs_out_of_range")
+        for field in ("errorCode", "errorSignature"):
+            val = rep.get(field)
+            if not isinstance(val, str) or len(val) > 64:
+                errors.append(f"{tag}_{field}_invalid")
+        queue_depth = rep.get("queueDepth")
+        if not _is_int(queue_depth) or queue_depth < 0:
+            errors.append(f"{tag}_queueDepth_invalid")
+        if not isinstance(rep.get("version"), str) or not rep.get("version"):
+            errors.append(f"{tag}_version_invalid")
+        seq = rep.get("seq")
+        if not _is_int(seq) or seq < 1:
+            errors.append(f"{tag}_seq_invalid")
+        elif seq <= prev_seq:
+            errors.append(f"{tag}_seq_duplicate_or_regressing")
+        else:
+            prev_seq = seq
     return errors
 
 

@@ -1,0 +1,68 @@
+{
+  "base_commit": "395061c",
+  "env_label": "simulation on this host (Ubuntu, loopback store seed); NOT a physical cell",
+  "envelope": {
+    "discovery_counters": [],
+    "dropped_records": 0,
+    "generated_at": 1797402327,
+    "network_counters": [],
+    "queue_depth": 1,
+    "schema": "wasl-telemetry/1",
+    "schema_version": 1,
+    "tools": {
+      "git": {
+        "records": []
+      },
+      "sync": {
+        "records": []
+      },
+      "transfer": {
+        "records": [
+          {
+            "attempts": 0,
+            "chunk_bucket": "<=16KiB",
+            "dedupe_fingerprint": "833611e594b9336e3eadd62bb067803e",
+            "duration_bucket": "<10s",
+            "error_signature": "none",
+            "job_kind": "outbound",
+            "outcome": "ok",
+            "policy": "when_available",
+            "priority": "normal",
+            "progress_bucket": "none",
+            "size_bucket": "<1MiB",
+            "startedAt": 1797402327,
+            "state_class": "Completed",
+            "taskType": "runtime",
+            "task_ref": "bb709939bc2eb7fc",
+            "tool": "transfer"
+          },
+          {
+            "attempts": 0,
+            "chunk_bucket": "<=16KiB",
+            "dedupe_fingerprint": "a51cb00a9ec80dc086412ae7d753993e",
+            "duration_bucket": "<10s",
+            "error_signature": "transport_interrupted",
+            "job_kind": "outbound",
+            "outcome": "fail",
+            "policy": "when_available",
+            "priority": "normal",
+            "progress_bucket": "none",
+            "size_bucket": "<1MiB",
+            "startedAt": 1797402327,
+            "state_class": "Failed",
+            "taskType": "runtime",
+            "task_ref": "d22608cd8ee6d4fd",
+            "tool": "transfer"
+          }
+        ]
+      }
+    },
+    "truncated": false,
+    "window_hours": 6.0,
+    "window_id": 83213
+  },
+  "evidence_env": "SIM-HOST-01",
+  "generated_at": 1797402327,
+  "kind": "REP internal envelope BEFORE v1 exporter",
+  "note": "startedAt in epoch seconds; no duration_ms; no pending_storage_full/pending_conflict counters"
+}

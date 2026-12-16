@@ -576,12 +576,38 @@ class DeviceDaemon:
             policy = args.get("policy")
             if policy is not None and policy not in telem.REP_POLICIES:
                 return {"ok": False, "error": "invalid_telemetry_policy"}
-            for k in ("addr", "ttl_hours", "window_hours", "interval_hours"):
+            # RA-4 hardening: validate numbers and address BEFORE
+            # storing anything; a rejected call changes no setting.
+            updates = {}
+            _num_keys = {"ttl_hours": "telemetry_ttl_hours",
+                         "window_hours": "telemetry_window_hours",
+                         "interval_hours": "telemetry_interval_hours"}
+            for k, key in _num_keys.items():
                 if args.get(k) is not None:
-                    key = {"addr": "telemetry_addr", "ttl_hours": "telemetry_ttl_hours",
-                           "window_hours": "telemetry_window_hours",
-                           "interval_hours": "telemetry_interval_hours"}[k]
-                    store.set_setting(key, str(args[k]))
+                    raw = args[k]
+                    try:
+                        num = float(raw)
+                    except (TypeError, ValueError):
+                        return {"ok": False, "error": "invalid_telemetry_number",
+                                "field": k}
+                    if isinstance(raw, bool) or num < 0 or num != num \
+                            or num in (float("inf"), float("-inf")):
+                        return {"ok": False, "error": "invalid_telemetry_number",
+                                "field": k}
+                    updates[key] = str(raw)
+            if args.get("addr") is not None:
+                addr = args["addr"]
+                valid = False
+                if isinstance(addr, str):
+                    host, sep, port_s = addr.rpartition(":")
+                    if sep and host.strip() and port_s.isdigit() \
+                            and not any(c.isspace() for c in host):
+                        valid = 1 <= int(port_s) <= 65535
+                if not valid:
+                    return {"ok": False, "error": "invalid_telemetry_addr"}
+                updates["telemetry_addr"] = addr
+            for key, value in updates.items():
+                store.set_setting(key, value)
             if policy is not None:
                 store.set_setting("telemetry_policy", policy)
             return {"ok": True}
@@ -715,6 +741,33 @@ class DeviceDaemon:
         run_no = record.get("run")
         if run_no is not None and not (isinstance(run_no, int) and 1 <= run_no <= 3):
             return {"ok": False, "error": "invalid_measure_run"}
+        # RA-3/F1 section-4 completeness (same gate as scripts/p2a_record.py):
+        # M2 requires kill_proof integers with done<total; M1/M4 require
+        # cpu_pct/cpu_source/ram_peak/ram_source. Incomplete records are
+        # rejected as incomplete_measure_fields and never stored.
+        def _incomplete(field):
+            store.log_event(job_id if isinstance(job_id, str) else None,
+                            "measure_record_rejected", f"field={field}")
+            return {"ok": False, "error": "incomplete_measure_fields",
+                    "field": field}
+
+        if scenario == "M2":
+            kp = record.get("kill_proof")
+            if not isinstance(kp, dict):
+                return _incomplete("kill_proof")
+            done_b, total_b = kp.get("done_bytes_at_kill"), kp.get("total_bytes")
+            if not (isinstance(done_b, int) and not isinstance(done_b, bool)
+                    and isinstance(total_b, int) and not isinstance(total_b, bool)
+                    and done_b >= 0 and done_b < total_b):
+                return _incomplete("kill_proof")
+        if scenario in ("M1", "M4"):
+            for f in ("cpu_pct", "cpu_source", "ram_peak", "ram_source"):
+                v = record.get(f)
+                if f in ("cpu_source", "ram_source"):
+                    if not isinstance(v, str) or not v.strip():
+                        return _incomplete(f)
+                elif not isinstance(v, (int, float)) or isinstance(v, bool):
+                    return _incomplete(f)
         job = None
         if job_id is not None:
             job = store.get_job(job_id) if isinstance(job_id, str) else None

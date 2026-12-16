@@ -113,6 +113,32 @@ def build_record(fields: dict, counters: dict | None = None) -> dict:
         for k in network:
             if k not in NETWORK_FIELDS:
                 raise RecordRejected(str(k), "unknown_field")
+    kill_proof = record.get("kill_proof")
+    if isinstance(kill_proof, dict):
+        for k in kill_proof:
+            if k not in ("done_bytes_at_kill", "total_bytes"):
+                raise RecordRejected(str(k), "unknown_field")
+    # RA-3/F1 section-4 completeness (same gate as the daemon handler):
+    # M2 requires kill_proof integers with done<total; M1/M4 require
+    # cpu_pct/cpu_source/ram_peak/ram_source. Incomplete records are
+    # rejected as incomplete_measure_fields, never emitted.
+    if scenario == "M2":
+        if not isinstance(kill_proof, dict):
+            raise RecordRejected("kill_proof", "incomplete_measure_fields")
+        done_b = kill_proof.get("done_bytes_at_kill")
+        total_b = kill_proof.get("total_bytes")
+        if not (isinstance(done_b, int) and not isinstance(done_b, bool)
+                and isinstance(total_b, int) and not isinstance(total_b, bool)
+                and done_b >= 0 and done_b < total_b):
+            raise RecordRejected("kill_proof", "incomplete_measure_fields")
+    if scenario in ("M1", "M4"):
+        for f in ("cpu_pct", "cpu_source", "ram_peak", "ram_source"):
+            v = record.get(f)
+            if f in ("cpu_source", "ram_source"):
+                if not isinstance(v, str) or not v.strip():
+                    raise RecordRejected(f, "incomplete_measure_fields")
+            elif not isinstance(v, (int, float)) or isinstance(v, bool):
+                raise RecordRejected(f, "incomplete_measure_fields")
     record["candidate"] = candidate
     record["candidate_implemented"] = (candidate == "mtls-tcp")
     record["transport_baseline"] = "mTLS/TCP"

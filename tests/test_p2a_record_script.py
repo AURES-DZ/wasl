@@ -54,7 +54,9 @@ class TestP2ARecordScript(unittest.TestCase):
         rec = mod.build_record(
             {"cell": "LAB-AND-01", "scenario": "M1", "run": 1,
              "candidate": "mtls-tcp", "candidate_implemented": False,
-             "transport_baseline": "forged"},
+             "transport_baseline": "forged",
+             "cpu_pct": 1.0, "cpu_source": "sim",
+             "ram_peak": 1024, "ram_source": "sim"},
             {"bytes_total": 100})
         self.assertTrue(rec["candidate_implemented"])
         self.assertEqual(rec["transport_baseline"], "mTLS/TCP")
@@ -69,6 +71,45 @@ class TestP2ARecordScript(unittest.TestCase):
         self.assertEqual(cm.exception.field, "src_path")
         with self.assertRaises(mod.RecordRejected) as cm:
             mod.build_record({"cell": "X", "bogus_field": 1})
+        self.assertEqual(cm.exception.kind, "unknown_field")
+
+    def test_section4_completeness_gates(self):
+        # RA-3/F1: M2 requires kill_proof{done<total ints}; M1/M4
+        # require cpu_pct/cpu_source/ram_peak/ram_source. Incomplete
+        # records rejected as incomplete_measure_fields, never emitted.
+        base = {"cell": "LAB-AND-01", "run": 1, "candidate": "mtls-tcp"}
+
+        def rejected(fields, field):
+            with self.assertRaises(mod.RecordRejected) as cm:
+                mod.build_record(dict(base, **fields))
+            self.assertEqual(cm.exception.kind, "incomplete_measure_fields")
+            self.assertEqual(cm.exception.field, field)
+
+        rejected({"scenario": "M2"}, "kill_proof")
+        rejected({"scenario": "M2",
+                  "kill_proof": {"done_bytes_at_kill": 100, "total_bytes": 100}},
+                 "kill_proof")
+        rejected({"scenario": "M2",
+                  "kill_proof": {"done_bytes_at_kill": 50.5, "total_bytes": 100}},
+                 "kill_proof")
+        rejected({"scenario": "M2",
+                  "kill_proof": {"done_bytes_at_kill": 50}}, "kill_proof")
+        rejected({"scenario": "M1", "cpu_pct": 1.0, "cpu_source": "sim",
+                  "ram_peak": 1024}, "ram_source")
+        rejected({"scenario": "M4", "cpu_pct": 1.0, "ram_peak": 1024,
+                  "ram_source": "sim"}, "cpu_source")
+        # Complete records pass.
+        rec = mod.build_record(dict(base, scenario="M2", kill_proof={
+            "done_bytes_at_kill": 50, "total_bytes": 100}))
+        self.assertEqual(rec["scenario"], "M2")
+        rec = mod.build_record(dict(base, scenario="M4", cpu_pct=2.0,
+                                    cpu_source="sim", ram_peak=2048,
+                                    ram_source="sim"))
+        self.assertEqual(rec["scenario"], "M4")
+        # kill_proof subfield names enforced like the daemon handler.
+        with self.assertRaises(mod.RecordRejected) as cm:
+            mod.build_record(dict(base, scenario="M2", kill_proof={
+                "done_bytes_at_kill": 1, "total_bytes": 2, "bogus_sub": 3}))
         self.assertEqual(cm.exception.kind, "unknown_field")
 
 

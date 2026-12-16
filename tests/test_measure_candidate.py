@@ -136,6 +136,43 @@ class TestMeasureRecord(unittest.TestCase):
             finally:
                 sim.a.call("set_measure_candidate", {"value": "off"})
 
+    def test_7_record_completeness_gates(self):
+        # RA-3/F1: daemon path enforces section-4 completeness with
+        # incomplete_measure_fields; incomplete records never stored.
+        with SimulatedPair(self) as sim:
+            sim.start_both().pair().configure_beacons()
+            sim.set_segment_defaults(sim.a, sim.b, size=16384)
+            src = sim.write_src("complete.bin", 32 * 1024, seed=109)
+            job_id = sim.send(src)
+            sim.a.wait_job(job_id, {"Completed"}, timeout=60)
+            base = {"job_id": job_id, "cell": "SIM-01",
+                    "candidate": "mtls-tcp", "run": 1}
+            # M2 without kill_proof, and with done==total: rejected.
+            for rec in (dict(base, scenario="M2"),
+                        dict(base, scenario="M2", kill_proof={
+                            "done_bytes_at_kill": 100, "total_bytes": 100})):
+                r = sim.a.call("measure_record", {"record": rec})
+                self.assertFalse(r.get("ok"), r)
+                self.assertEqual(r.get("error"), "incomplete_measure_fields")
+                self.assertEqual(r.get("field"), "kill_proof")
+            # M1 missing ram_source: rejected naming the field.
+            r = sim.a.call("measure_record", {"record": dict(
+                base, scenario="M1", cpu_pct=1.0, cpu_source="sim",
+                ram_peak=1024)})
+            self.assertFalse(r.get("ok"), r)
+            self.assertEqual(r.get("error"), "incomplete_measure_fields")
+            self.assertEqual(r.get("field"), "ram_source")
+            # Complete M2 and M1 records stored.
+            r = sim.a.call("measure_record", {"record": dict(
+                base, scenario="M2", kill_proof={
+                    "done_bytes_at_kill": 50, "total_bytes": 100})})
+            self.assertTrue(r.get("ok"), r)
+            r = sim.a.call("measure_record", {"record": dict(
+                base, scenario="M1", cpu_pct=1.0, cpu_source="sim",
+                ram_peak=1024, ram_source="sim")})
+            self.assertTrue(r.get("ok"), r)
+            self.assertEqual(sim.a.status()["measure_candidate"], "off")
+
 
 if __name__ == "__main__":
     unittest.main()

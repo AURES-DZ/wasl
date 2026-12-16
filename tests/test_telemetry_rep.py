@@ -17,13 +17,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core import telemetry as telem  # noqa: E402
 from core.store import Store  # noqa: E402
-from sim_harness import SimulatedPair, blake3_of  # noqa: E402
+from core.identity import create_identity  # noqa: E402
+from sim_harness import Device, SimulatedPair, blake3_of  # noqa: E402
 
 RECORD_KEYS = {
     "tool", "taskType", "outcome", "startedAt", "task_ref", "dedupe_fingerprint",
     "job_kind", "policy", "priority", "state_class", "attempts",
-    "duration_bucket", "size_bucket", "chunk_bucket", "error_signature",
-    "progress_bucket",
+    "duration_ms", "duration_bucket", "size_bucket", "chunk_bucket",
+    "error_signature", "progress_bucket",
+}
+V1_KEYS = {
+    "v", "toolId", "projectId", "taskType", "startedAt", "durationMs",
+    "outcome", "errorCode", "errorSignature", "queueDepth", "version", "seq",
 }
 
 
@@ -87,6 +92,9 @@ class TestAggregateUnit(unittest.TestCase):
             self.assertIsInstance(rec["startedAt"], int)
             self.assertLessEqual(rec["startedAt"],
                                  payload["generated_at"] + telem.CLOCK_SKEW_TOLERANCE_S)
+            self.assertIsInstance(rec["duration_ms"], int)
+            self.assertGreaterEqual(rec["duration_ms"], 0)
+            self.assertLessEqual(rec["duration_ms"], telem.DURATION_MS_MAX)
         self.assertNotIn("clock_skew_tolerance_s", payload)
         self.assertEqual(telem.TASK_TYPES,
                          ("build", "test", "deploy", "runtime", "sync", "other"))
@@ -111,6 +119,99 @@ class TestAggregateUnit(unittest.TestCase):
                              telem.PAYLOAD_CAP_BYTES)
         self.assertTrue(payload["truncated"])
         self.assertGreater(payload["dropped_records"], 0)
+
+    def test_storage_full_conflict_counted_not_emitted(self):
+        # F1 ruling: resting states are header counters only, never
+        # records (no central outcome exists for them).
+        self._job("j-ok2", "ok2.bin")
+        self._job("j-full", "full.bin", state="StorageFull",
+                  reason="destination_storage_full")
+        self._job("j-conf", "conf.bin", state="Conflict",
+                  reason="destination_conflict")
+        payload = telem.aggregate(self.store, now=time.time())
+        self.assertEqual(payload["pending_storage_full"], 1)
+        self.assertEqual(payload["pending_conflict"], 1)
+        records = payload["tools"]["transfer"]["records"]
+        self.assertEqual(len(records), 1)
+        sigs = {r["error_signature"] for r in records}
+        self.assertNotIn("storage_full", sigs)
+        self.assertNotIn("conflict", sigs)
+
+    def test_v1_reports_literal_fields_ms_and_seq(self):
+        self._job("j-v1ok", "v1.bin")
+        self._job("j-v1fail", "v1f.bin", state="Failed",
+                  reason="connection_lost")
+        payload = telem.aggregate(self.store, now=time.time())
+        reports = telem.emit_v1_reports(payload, self.store)
+        self.assertEqual(len(reports), 2)
+        self.assertEqual([r["seq"] for r in reports], [1, 2])
+        for rep in reports:
+            self.assertEqual(set(rep), V1_KEYS)
+            self.assertEqual(rep["v"], 1)
+            self.assertEqual(rep["toolId"], "wasl")
+            self.assertEqual(rep["projectId"], "wasl")
+            self.assertEqual(rep["taskType"], "runtime")
+            self.assertIn(rep["outcome"], telem.OUTCOMES)
+            self.assertIsInstance(rep["startedAt"], int)
+            self.assertLessEqual(
+                rep["startedAt"],
+                payload["generated_at"] * 1000 + telem.CLOCK_SKEW_TOLERANCE_MS)
+            self.assertIsInstance(rep["durationMs"], int)
+            self.assertGreaterEqual(rep["durationMs"], 0)
+            self.assertLessEqual(rep["durationMs"], telem.DURATION_MS_MAX)
+            self.assertEqual(rep["errorCode"], rep["errorSignature"])
+            self.assertLessEqual(len(rep["errorCode"]), 64)
+            self.assertEqual(rep["queueDepth"], payload["queue_depth"])
+            self.assertEqual(rep["version"], "0.1")
+            self.assertNotIn("clock_skew_tolerance_s", rep)
+        self.assertEqual(
+            telem.validate_v1_reports(reports, payload["generated_at"]), [])
+        merged = dict(payload, v1_reports=reports)
+        self.assertEqual(telem.validate_payload(merged), [])
+        self.assertEqual(self.store.get_setting("telemetry_seq"), "2")
+
+    def test_v1_seq_survives_reopen_and_continues(self):
+        self._job("j-seq1", "seq.bin")
+        payload = telem.aggregate(self.store, now=time.time())
+        first = telem.emit_v1_reports(payload, self.store)
+        self.assertEqual([r["seq"] for r in first], [1])
+        self.store.close()
+        self.store = Store(Path(self.dir) / "dev")
+        second = telem.emit_v1_reports(payload, self.store)
+        self.assertEqual([r["seq"] for r in second], [2])
+        self.assertEqual(
+            telem.validate_v1_reports(first + second,
+                                      payload["generated_at"]), [])
+
+    def test_v1_validation_rejects_tampering(self):
+        self._job("j-tamp", "tamp.bin")
+        payload = telem.aggregate(self.store, now=time.time())
+        good = telem.emit_v1_reports(payload, self.store)
+        gen = payload["generated_at"]
+
+        def errors(mutate):
+            reps = json.loads(json.dumps(good))
+            mutate(reps)
+            return telem.validate_v1_reports(reps, gen)
+
+        self.assertTrue(any("seq" in e for e in
+                            errors(lambda r: r.append(dict(r[0])))))
+        self.assertTrue(any("unknown" in e for e in
+                            errors(lambda r: r[0].update(bogus_field=1))))
+        self.assertTrue(any("missing" in e for e in
+                            errors(lambda r: r[0].pop("outcome"))))
+        self.assertTrue(any("startedAt_future_skew" in e for e in errors(
+            lambda r: r[0].update(startedAt=gen * 1000 + 300001))))
+        self.assertTrue(any("bad_outcome" in e for e in
+                            errors(lambda r: r[0].update(outcome="completed"))))
+        self.assertTrue(any("bad_taskType" in e for e in
+                            errors(lambda r: r[0].update(taskType="transfer"))))
+        self.assertTrue(any("durationMs_out_of_range" in e for e in errors(
+            lambda r: r[0].update(durationMs=telem.DURATION_MS_MAX + 1))))
+        self.assertTrue(any("unknown" in e and "clock_skew_tolerance_s" in e
+                            for e in errors(
+                                lambda r: r[0].update(
+                                    clock_skew_tolerance_s=300))))
 
 
 class TestTelemetryDaemon(unittest.TestCase):
@@ -226,6 +327,52 @@ class TestTelemetryDaemon(unittest.TestCase):
             self.assertEqual(sim.a.db(
                 "SELECT COUNT(*) n FROM manifests WHERE manifest_hash=?",
                 (pending[0]["manifest_hash"],))[0]["n"], 0)
+
+    def test_set_telemetry_hardening_rejects_without_state_change(self):
+        # RA-4: invalid numbers/address are rejected and NO setting
+        # changes (validated before storing anything).
+        root = Path(tempfile.mkdtemp(prefix="wasl-test-hard-", dir="/tmp/opencode"))
+        dev = Device(root, "A")
+        create_identity(dev.data_dir, "DeviceA")
+        keys = ("telemetry_addr", "telemetry_ttl_hours",
+                "telemetry_window_hours", "telemetry_interval_hours",
+                "telemetry_policy")
+
+        def snapshot():
+            return {k: dev.db(
+                "SELECT value v FROM settings WHERE key=?", (k,))[0]["v"]
+                for k in keys}
+
+        try:
+            dev.start()
+            r = dev.call("set_telemetry", {
+                "addr": "127.0.0.1:9999", "ttl_hours": 12,
+                "window_hours": 6, "interval_hours": 2,
+                "policy": "when_available"})
+            self.assertTrue(r.get("ok"), r)
+            before = snapshot()
+            self.assertEqual(before["telemetry_addr"], "127.0.0.1:9999")
+            bad_calls = (
+                ({"addr": "noport"}, "invalid_telemetry_addr"),
+                ({"addr": "127.0.0.1:0"}, "invalid_telemetry_addr"),
+                ({"addr": "127.0.0.1:65536"}, "invalid_telemetry_addr"),
+                ({"addr": ":9999"}, "invalid_telemetry_addr"),
+                ({"addr": "has space:9999"}, "invalid_telemetry_addr"),
+                ({"ttl_hours": -1}, "invalid_telemetry_number"),
+                ({"window_hours": "abc"}, "invalid_telemetry_number"),
+                ({"interval_hours": True}, "invalid_telemetry_number"),
+                # Mixed valid+invalid: nothing at all is stored.
+                ({"addr": "127.0.0.1:10000", "ttl_hours": -5},
+                 "invalid_telemetry_number"),
+            )
+            for args, err in bad_calls:
+                r = dev.call("set_telemetry", args)
+                self.assertFalse(r.get("ok"), args)
+                self.assertEqual(r.get("error"), err, args)
+                self.assertEqual(snapshot(), before, args)
+        finally:
+            dev.stop(kill=True)
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

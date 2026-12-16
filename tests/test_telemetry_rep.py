@@ -213,6 +213,47 @@ class TestAggregateUnit(unittest.TestCase):
                                 lambda r: r[0].update(
                                     clock_skew_tolerance_s=300))))
 
+    def test_v1_seq_corrupt_fails_closed(self):
+        # Binding defect 1 (verdict on d538649): a corrupt/negative
+        # telemetry_seq high-water mark must fail closed — no emission,
+        # no overwrite — never silently restart seq at 1.
+        self._job("j-corrupt", "corrupt.bin")
+        payload = telem.aggregate(self.store, now=time.time())
+        for bad in ("bogus", "-3", "1.5"):
+            self.store.set_setting("telemetry_seq", bad)
+            with self.assertRaises(ValueError):
+                telem.emit_v1_reports(payload, self.store)
+            self.assertEqual(self.store.get_setting("telemetry_seq"), bad,
+                             "corrupt mark must not be overwritten")
+        self.store.set_setting("telemetry_seq", "0")
+        reports = telem.emit_v1_reports(payload, self.store)
+        self.assertEqual([r["seq"] for r in reports], [1])
+
+    def test_pending_counters_ignore_window_age(self):
+        # Binding defect 2 (verdict on d538649): pending counters are a
+        # current snapshot like queue_depth, not window-clipped; the
+        # security exclusion still applies before counting, and
+        # records remain window-filtered.
+        now = time.time()
+        old = now - 7 * 86400
+        self._job("j-recent", "recent.bin")
+        self._job("j-oldfull", "oldfull.bin", state="StorageFull",
+                  reason="destination_storage_full")
+        self._job("j-oldconf", "oldconf.bin", state="Conflict",
+                  reason="destination_conflict")
+        self._job("j-oldok", "oldok.bin")
+        self._job("j-oldsecrej", "oldsec.bin", state="StorageFull",
+                  reason="hello_rejected:revoked")
+        for jid in ("j-oldfull", "j-oldconf", "j-oldok", "j-oldsecrej"):
+            self.store.conn.execute(
+                "UPDATE jobs SET created_at=?, updated_at=? WHERE job_id=?",
+                (old, old, jid))
+        payload = telem.aggregate(self.store, now=now)
+        self.assertEqual(payload["pending_storage_full"], 1)
+        self.assertEqual(payload["pending_conflict"], 1)
+        records = payload["tools"]["transfer"]["records"]
+        self.assertEqual(len(records), 1, "records remain window-filtered")
+
 
 class TestTelemetryDaemon(unittest.TestCase):
     def _listener(self):

@@ -182,13 +182,17 @@ def aggregate(store, now: float | None = None) -> dict:
             continue  # sensitive: never aggregated
         if is_security_reason(job.get("reason")):
             continue  # security-rejected: excluded as record AND signature
-        if float(job["updated_at"] or 0) < since:
-            continue
+        # Resting-state counters are a CURRENT snapshot (like
+        # queue_depth), not window-clipped (binding defect 2): a job
+        # resting longer than the window is still pending a decision.
+        # Security exclusion above remains the only pre-count filter.
         if job["state"] == "StorageFull":
             pending_storage_full += 1
             continue
         if job["state"] == "Conflict":
             pending_conflict += 1
+            continue
+        if float(job["updated_at"] or 0) < since:
             continue
         outcome = outcome_of(job["state"], job.get("reason"))
         if outcome is None:
@@ -364,10 +368,17 @@ def emit_v1_reports(payload: dict, store=None) -> list[dict]:
     queue_depth = int(payload.get("queue_depth") or 0)
     seq = 0
     if store is not None:
+        # Fail closed (binding defect 1 on d538649): a corrupt or
+        # negative high-water mark must never silently restart seq at
+        # 1 (duplicating a previous batch) or emit seq<1. Nothing is
+        # emitted and the mark is not overwritten on this path.
+        raw_seq = store.get_setting("telemetry_seq", "0")
         try:
-            seq = int(store.get_setting("telemetry_seq", "0") or 0)
+            seq = int(raw_seq)
         except (TypeError, ValueError):
-            seq = 0
+            raise ValueError("telemetry_seq_corrupt_unparseable") from None
+        if seq < 0:
+            raise ValueError("telemetry_seq_corrupt_negative")
     reports = []
     for rec in payload.get("tools", {}).get("transfer", {}).get("records", []):
         seq += 1

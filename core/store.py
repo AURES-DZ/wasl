@@ -226,6 +226,12 @@ class Store:
     def _load_or_create_storage_key(self) -> bytes:
         key_path = self.data_dir / "storage.key"
         if key_path.exists():
+            # SEC-2: tighten BEFORE reading; fail closed if tightening
+            # fails (never read a loosely-permissioned key silently).
+            try:
+                os.chmod(key_path, 0o600)
+            except OSError as exc:
+                raise PermissionError("storage_key_chmod_failed") from exc
             return key_path.read_bytes()
         key = os.urandom(32)
         fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

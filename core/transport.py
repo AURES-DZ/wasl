@@ -112,8 +112,23 @@ def my_info(identity: idmod.DeviceIdentity) -> dict:
 
 
 def client_hello(conn: Conn, identity: idmod.DeviceIdentity,
-                 intent: str = "transfer") -> dict:
-    """Client side of the challenge-response. Returns server reply header."""
+                 intent: str = "transfer", expected_fp=None) -> dict:
+    """Client side of the challenge-response. Returns server reply header.
+
+    SEC-1: when expected_fp is given (a fingerprint string or an
+    iterable of acceptable fingerprints), the TLS peer fingerprint is
+    pinned BEFORE anything is sent or signed. A wrong or missing
+    server fingerprint raises ProtocolError("cert_fingerprint_mismatch")
+    and no signed hello ever reaches the unverified server (closes the
+    one-session signature-relay window). expected_fp=None preserves the
+    legacy no-precheck behaviour for callers without a pin."""
+    if expected_fp is not None:
+        acceptable = ({expected_fp} if isinstance(expected_fp, str)
+                      else set(expected_fp))
+        acceptable.discard(None)
+        acceptable.discard("")
+        if conn.peer_cert_fp not in acceptable:
+            raise ProtocolError("cert_fingerprint_mismatch")
     conn.send({"type": "hello_offer", "intent": intent, "info": my_info(identity)})
     reply, _ = conn.recv()
     if reply.get("type") != "challenge":

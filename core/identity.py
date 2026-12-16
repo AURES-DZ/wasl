@@ -134,13 +134,18 @@ def create_identity(data_dir: str | Path, name: str) -> DeviceIdentity:
 
 def load_identity(data_dir: str | Path) -> DeviceIdentity:
     data_dir = Path(data_dir)
-    key_pem = (data_dir / "identity.key.pem").read_bytes()
-    private_key = serialization.load_pem_private_key(key_pem, password=None)
-    if stat.S_IMODE(os.stat(data_dir / "identity.key.pem").st_mode) & 0o077:
+    key_path = data_dir / "identity.key.pem"
+    # SEC-2: tighten private-key permissions BEFORE reading it; fail
+    # closed if tightening fails (never read a loosely-permissioned
+    # key silently, never return an identity on this path). A 0644
+    # key left by an older build is corrected to 0600 here.
+    if key_path.exists():
         try:
-            os.chmod(data_dir / "identity.key.pem", 0o600)
-        except OSError:
-            pass
+            os.chmod(key_path, 0o600)
+        except OSError as exc:
+            raise PermissionError("identity_key_chmod_failed") from exc
+    key_pem = key_path.read_bytes()
+    private_key = serialization.load_pem_private_key(key_pem, password=None)
     cert = x509.load_pem_x509_certificate(
         (data_dir / "identity.cert.pem").read_bytes())
     meta = json.loads((data_dir / "identity.json").read_text(encoding="utf-8"))

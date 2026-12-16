@@ -813,7 +813,15 @@ class DeviceDaemon:
                           trust_level="limited", last_addr=addr)
         conn = self._connect_tls(addr)
         try:
-            reply = tx.client_hello(conn, self.identity, intent="pair")
+            try:
+                # SEC-1: pin the advertiser fingerprint from the QR
+                # BEFORE any signed hello or pair_confirm is sent.
+                reply = tx.client_hello(conn, self.identity, intent="pair",
+                                        expected_fp=payload["fingerprint"])
+            except tx.ProtocolError as exc:
+                if "cert_fingerprint_mismatch" in str(exc):
+                    return {"ok": False, "error": "advertiser_fingerprint_mismatch"}
+                raise
             if reply.get("type") != "hello_ok":
                 return {"ok": False, "error": f"hello_{reply.get('reason', reply.get('type'))}"}
             # Pin: the TLS peer must be exactly the device the QR named.

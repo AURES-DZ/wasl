@@ -205,7 +205,20 @@ class SenderEngine:
         try:
             conn = self.connector(addr)
             self.store.update_job(job_id, state="Authenticating", reason="")
-            reply = client_hello(conn, self.identity)
+            # SEC-1: pin the expected server fingerprint BEFORE any
+            # signed hello. The acceptable set mirrors the existing
+            # post-hello acceptance logic (cert_fp or peer_fp of the
+            # pinned peer record); a missing peer fingerprint aborts
+            # here too instead of skipping the check.
+            _peer_rec = self.store.get_peer(job["peer_fp"])
+            _expected_fp = set()
+            if _peer_rec:
+                for _k in ("cert_fp", "peer_fp"):
+                    if _peer_rec.get(_k):
+                        _expected_fp.add(_peer_rec[_k])
+            if not _expected_fp:
+                _expected_fp.add(job["peer_fp"])
+            reply = client_hello(conn, self.identity, expected_fp=_expected_fp)
             if reply.get("type") == "hello_reject":
                 why = reply.get("reason", "")
                 if why in ("revoked", "key_changed", "unknown_peer"):
@@ -329,7 +342,18 @@ class SenderEngine:
                 return {"ok": True, "state": "Completed", "reason": ""}
             return self._fail(job_id, "Interrupted",
                               f"complete_{done_hdr.get('type')}:{done_hdr.get('reason','')}")
-        except (ProtocolError, ConnectionError, OSError) as exc:
+        except ProtocolError as exc:
+            if "cert_fingerprint_mismatch" in str(exc):
+                # SEC-1: wrong/missing server fingerprint — no signed
+                # hello was sent; abort as security with the same
+                # reason as the legacy post-hello pin failure.
+                self.store.log_event(job_id, "cert_fingerprint_rejected",
+                                     "pre-hello pin mismatch")
+                return self._fail(job_id, "AbandonedSecurity",
+                                  "cert_fingerprint_changed")
+            self.store.log_event(job_id, "transport_error", type(exc).__name__)
+            return self._fail(job_id, "Interrupted", "connection_lost")
+        except (ConnectionError, OSError) as exc:
             self.store.log_event(job_id, "transport_error", type(exc).__name__)
             return self._fail(job_id, "Interrupted", "connection_lost")
         finally:

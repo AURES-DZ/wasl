@@ -97,3 +97,7 @@
 ## سلسلة احتياط Nemotron لمسارات المراجعة (بحث WASL، اعتماد 2026-12-16)
 
 مطابقة للخطة الموحدة (بحث Phone): ‏`nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b` بعد جس ‏completion واحد متباعد ← ‏`opencode/nemotron-3.5-super-vl-free` ← ‏`opencode/nemotron-3.5-lightning-free` ← ‏Muse Ember الحي ← ‏GLM-5.3 Flash للخفيف ← سطر مانع؛ بلا جسّات متكررة ولا أبناء مراجعة قبل تحقق ‏completion، وكل تقرير يسمّي النموذج الحي وcompletion والمورد. أول تطبيق: المراجعة المستقلة ‏`ses_d826ef603ffeDK3hXFzFdjBFAp` بنموذج 550B الحي (اكتملت وحُكمت). التفصيل في `VERIFICATION_M3_WIP.md`؛ والنماذج الحالية وبوابات النقل/P2-A ‏`NOT VERIFIED` بلا تغيير.
+
+## الدفعة التالية الوحيدة (أمر زوج ذاتي 2026-12-16): F2 mDNS/DNS-SD (stdlib)
+
+المواصفة: `docs/NEXT_BATCH_F2_MDNS_SPEC.md` — عميل استعلام `_wasl._tcp.local` خفيف (RFC 6762/6763)، تحليل دفاعي (حد حزمة 1500B، إسقاط مشوهات)، حقول TXT مسموحة فقط (`fp`/`p`/`v`)، سقوط صادق لمنارة UDP الحالية عند عزل AP/فلترة multicast، إعدادات جديدة `mdns_enabled/timeout/retry` بتصليب `set_telemetry`. اختبارات: fuzzing إسقاط، دورة استعلام/استجابة، عدة معلنين محاكاة، سقوط multicast→beacon UDP، تحقق حقول TXT — كلها محاكاة `SIMULATION` <5s، stdlib فقط، صفر تبعيات. البوابات: مطابقة مركزية/نقل حي `NOT VERIFIED`، خلايا P2-A فيزيائية `NOT VERIFIED`، Android `NOT VERIFIED`، P2-B مؤجل، علم قياس لا يُمس، قرص 10.4% خفيف فقط (إعادة قياس من مقعد التنفيذ قبل أي عمل ثقيل).

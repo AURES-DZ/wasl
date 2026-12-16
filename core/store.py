@@ -146,6 +146,10 @@ _DEFAULT_SETTINGS = {
     "segment_delay_ms": "0",       # test/simulation hook, default off
     "receive_root": "",
     "internet_reachable": "1",
+    # mDNS/DNS-SD discovery (F2): query-only, fallback to UDP beacon.
+    "mdns_enabled": "1",
+    "mdns_query_timeout_s": "2",
+    "mdns_retry": "2",
 }
 
 

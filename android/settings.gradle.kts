@@ -3,7 +3,7 @@ pluginManagement {
         google()
         mavenCentral()
         gradlePluginPortal()
-        maven("https://plugins.gradle.org/m2/")  // Kotlin plugins
+        maven("https://maven.pkg.jetbrains.space/kotlin/p/kotlin/maven")  // Kotlin plugins
     }
 }
 

@@ -201,6 +201,16 @@ def main(argv=None) -> int:
     p = sub.add_parser("measure-record", help="Submit a P2-A measurement record (validated & sanitized)")
     p.add_argument("--record-file", required=True, help="Path to JSON file with measurement record")
 
+    # Measure run (for P2-A automation)
+    measure_sub = sub.add_parser("measure", help="Measurement commands")
+    measure_sub_sub = measure_sub.add_subparsers(dest="measure_cmd", required=True)
+    p = measure_sub_sub.add_parser("run", help="Run a single measurement scenario")
+    p.add_argument("--cell", required=True, help="Cell ID (e.g., LAB-AND-01)")
+    p.add_argument("--scenario", required=True, choices=["M3", "M1", "M2", "M4"])
+    p.add_argument("--run", required=True, type=int, choices=[1, 2, 3])
+    p.add_argument("--candidate", required=True, choices=["mtls-tcp", "quinn", "iroh"])
+    p.add_argument("--simulation", action="store_true", help="Run in SIMULATION mode")
+
     args = ap.parse_args(argv)
 
     if args.command == "init":
@@ -317,6 +327,15 @@ def main(argv=None) -> int:
     if args.command == "set-peer-addr":
         return _emit(control_call(args.control, "set_peer_addr",
                                   {"peer_fp": args.peer_fp, "addr": args.addr}))
+    if args.command == "measure":
+        if args.measure_cmd == "run":
+            return _emit(control_call(args.control, "measure_run", {
+                "cell": args.cell,
+                "scenario": args.scenario,
+                "run": args.run,
+                "candidate": args.candidate,
+                "simulation": args.simulation
+            }))
     return 2
 
 

@@ -669,6 +669,8 @@ class DeviceDaemon:
             return {"ok": True, "measure_candidate": store.get_setting("measure_candidate")}
         if cmd == "measure_record":
             return self._measure_record(args.get("record") or {})
+        if cmd == "measure_run":
+            return self._measure_run(args)
         if cmd == "set_relay":
             for k in ("relay_policy", "rendezvous_enabled", "rendezvous_addr",
                       "relay_enabled", "relay_addr", "relay_self_hosted"):
@@ -843,6 +845,86 @@ class DeviceDaemon:
         store.log_event(job["job_id"] if job else None, "measure_record",
                         json.dumps(sanitized, sort_keys=True)[:4000])
         return {"ok": True, "measure_record": sanitized}
+
+    # ---------------------------------------------------------- measurement run
+    def _measure_run(self, args: dict) -> dict:
+        """Run a single measurement scenario for P2-A."""
+        cell = args.get("cell")
+        scenario = args.get("scenario")
+        run = args.get("run")
+        candidate = args.get("candidate")
+        simulation = args.get("simulation", False)
+
+        if not all([cell, scenario, run, candidate]):
+            return {"ok": False, "error": "missing_required_args"}
+
+        if scenario not in ("M1", "M2", "M3", "M4"):
+            return {"ok": False, "error": "invalid_scenario"}
+        if not (isinstance(run, int) and 1 <= run <= 3):
+            return {"ok": False, "error": "invalid_run"}
+        if not tx.validate_measure_candidate(candidate):
+            return {"ok": False, "error": "invalid_candidate"}
+
+        if simulation:
+            # Return simulated measurement record
+            import time
+            import uuid
+            base_record = {
+                "cell": cell,
+                "model": "SIMULATION",
+                "oem": "WASL",
+                "os_build": "sim",
+                "wasl_commit": "sim",
+                "scenario": scenario,
+                "run": run,
+                "candidate": candidate,
+                "candidate_implemented": (candidate == "mtls-tcp"),
+                "transport_baseline": "mTLS/TCP",
+                "network": {"ap": "sim", "band": "2.4GHz", "rtt_ms": 2, "nat_case": "none"},
+                "verdict": "SIMULATED",
+                "reason": "simulation_mode",
+                "duration_s": 1.5,
+                "bytes_total": 1024 * 1024,
+                "segments_sent_total": 100,
+                "segments_verified": 100,
+                "resent_verified": 0,
+                "resume_first_chunk_s": 0.1,
+                "resume_complete_s": 0.5,
+                "discovery_s": 0.3,
+                "kill_proof": {"done_bytes_at_kill": 512 * 1024, "total_bytes": 1024 * 1024},
+                "cpu_pct": 12.5,
+                "cpu_source": "sim",
+                "ram_peak": 32 * 1024 * 1024,
+                "ram_source": "sim",
+                "pct_start": 85.0,
+                "pct_end": 84.5,
+                "pct_per_gib": 0.5,
+                "mah_per_gib": 10.0,
+                "temp_start_c": 35.0,
+                "temp_end_c": 36.0,
+                "segment_delay_ms": 0,
+                "job_id": str(uuid.uuid4())[:8],
+            }
+            # Apply scenario-specific adjustments
+            if scenario == "M3":
+                base_record["bytes_total"] = 10 * 1024 * 1024
+                base_record["segments_sent_total"] = 1000
+                base_record["segments_verified"] = 1000
+                base_record["duration_s"] = 5.0
+            elif scenario == "M2":
+                base_record["kill_proof"] = {"done_bytes_at_kill": 5 * 1024 * 1024, "total_bytes": 10 * 1024 * 1024}
+            elif scenario in ("M1", "M4"):
+                base_record["cpu_pct"] = 15.0
+                base_record["ram_peak"] = 48 * 1024 * 1024
+
+            store = self.store
+            store.log_event(None, "measure_run", f"cell={cell} scenario={scenario} run={run} candidate={candidate} simulation=1")
+            return {"ok": True, "measure_record": base_record}
+
+        # Physical mode - not implemented, return candidate_not_implemented per P2-B gate
+        store = self.store
+        store.log_event(None, "measure_run", f"cell={cell} scenario={scenario} run={run} candidate={candidate} simulation=0")
+        return {"ok": False, "error": "candidate_not_implemented"}
 
     # ---------------------------------------------------------- pairing
     def _pair_scan(self, qr_text: str, confirm: bool) -> dict:

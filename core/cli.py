@@ -131,6 +131,19 @@ def main(argv=None) -> int:
     p.add_argument("--peer-fp", required=True, help="Peer fingerprint (64 hex chars)")
     p.add_argument("--addr", required=True, help="Address in host:port format")
 
+    # Quick payload (F4)
+    p = sub.add_parser("send-text", help="Send a quick text snippet to a paired peer (<=1KB)")
+    p.add_argument("--peer-fp", required=True, help="Target peer fingerprint (64 hex chars)")
+    p.add_argument("text", help="Text content to send")
+
+    p = sub.add_parser("send-link", help="Send a quick link/URL to a paired peer (<=1KB)")
+    p.add_argument("--peer-fp", required=True, help="Target peer fingerprint (64 hex chars)")
+    p.add_argument("url", help="URL to send (http/https)")
+
+    p = sub.add_parser("send-json", help="Send a quick JSON payload to a paired peer (<=1KB)")
+    p.add_argument("--peer-fp", required=True, help="Target peer fingerprint (64 hex chars)")
+    p.add_argument("json_text", help="JSON string to send")
+
     # Environment
     p = sub.add_parser("set-env", help="Set environment conditions for scheduling (network, charging, night window)")
     p.add_argument("--network-kind", dest="network_kind", default=None,
@@ -205,20 +218,21 @@ def main(argv=None) -> int:
                     (["--simulation"] if args.simulation else ["--no-simulation"]))
         return 0
 
-    cmd_map = {
-        "status": ("status", {}),
-        "peers": ("peers", {}),
-        "notifications": ("notifications", {}),
-        "job": ("job", {"job_id": args.job_id}),
-        "approve": ("approve", {"job_id": args.job_id}),
-        "pause": ("pause", {"job_id": args.job_id}),
-        "resume": ("resume", {"job_id": args.job_id}),
-        "network-log": ("network_log", {"limit": args.limit}),
-        "discovery-log": ("discovery_log", {"job_id": args.job_id}),
-    }
-    if args.command in cmd_map:
-        cmd, payload = cmd_map[args.command]
-        return _emit(control_call(args.control, cmd, payload))
+    # Handle commands that don't need job_id first (to avoid AttributeError)
+    if args.command == "send-text":
+        return _emit(control_call(args.control, "send_quick", {
+            "peer_fp": args.peer_fp, "content": args.text, "qtype": "text"}))
+    if args.command == "send-link":
+        return _emit(control_call(args.control, "send_quick", {
+            "peer_fp": args.peer_fp, "content": args.url, "qtype": "link"}))
+    if args.command == "send-json":
+        # Validate it's valid JSON before sending
+        try:
+            json.loads(args.json_text)
+        except json.JSONDecodeError as exc:
+            return _emit({"ok": False, "error": f"invalid_json: {exc}"})
+        return _emit(control_call(args.control, "send_quick", {
+            "peer_fp": args.peer_fp, "content": args.json_text, "qtype": "json"}))
     if args.command == "make-qr":
         payload = {"addrs": [args.addr]} if args.addr else {}
         payload["ttl"] = args.ttl
@@ -238,6 +252,27 @@ def main(argv=None) -> int:
         return _emit(control_call(args.control, "send", {
             "peer_fp": args.peer_fp, "paths": args.paths, "dest_dir": args.dest_dir,
             "policy": args.policy, "priority": args.priority}))
+
+    # Commands that require job_id
+    cmd_map = {
+        "status": ("status", {}),
+        "peers": ("peers", {}),
+        "notifications": ("notifications", {}),
+        "job": ("job", {"job_id": args.job_id}),
+        "approve": ("approve", {"job_id": args.job_id}),
+        "pause": ("pause", {"job_id": args.job_id}),
+        "resume": ("resume", {"job_id": args.job_id}),
+        "network-log": ("network_log", {"limit": args.limit}),
+        "discovery-log": ("discovery_log", {"job_id": args.job_id}),
+        "resolve-conflict": ("resolve_conflict", {"job_id": args.job_id}),
+    }
+    if args.command in cmd_map:
+        cmd, payload = cmd_map[args.command]
+        if args.command == "resolve-conflict":
+            payload = {"job_id": args.job_id, "choice": args.choice}
+            if args.file_idx is not None:
+                payload["file_idx"] = args.file_idx
+        return _emit(control_call(args.control, cmd, payload))
     if args.command == "resolve-conflict":
         payload = {"job_id": args.job_id, "choice": args.choice}
         if args.file_idx is not None:

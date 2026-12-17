@@ -1,0 +1,11 @@
+# This is a placeholder file. The actual libwasl_daemon.so will be built from C++ sources
+# during the Gradle build process via CMake. This file exists to satisfy the build
+# system's expectation of the library structure.
+
+# The real implementation is in:
+# - android/app/src/main/cpp/daemon_bridge.cpp
+# - android/app/src/main/cpp/ipc_client.cpp
+# - android/daemon/jni/ (shared with desktop daemon)
+
+# Build with: ./gradlew :app:externalNativeBuildDebug
+# Or: ./gradlew :app:assembleDebug

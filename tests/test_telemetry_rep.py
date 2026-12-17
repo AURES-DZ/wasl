@@ -159,8 +159,14 @@ class TestAggregateUnit(unittest.TestCase):
             self.assertIsInstance(rep["durationMs"], int)
             self.assertGreaterEqual(rep["durationMs"], 0)
             self.assertLessEqual(rep["durationMs"], telem.DURATION_MS_MAX)
-            self.assertEqual(rep["errorCode"], rep["errorSignature"])
+            # Central schema: errorCode = raw error, errorSignature = SHA-256 fingerprint
+            self.assertIsInstance(rep["errorCode"], str)
             self.assertLessEqual(len(rep["errorCode"]), 64)
+            self.assertIsInstance(rep["errorSignature"], str)
+            # For non-"none" errors, errorSignature should be 64-char hex
+            if rep["errorCode"] and rep["errorCode"] != "none":
+                self.assertEqual(len(rep["errorSignature"]), 64)
+                self.assertTrue(all(c in "0123456789abcdef" for c in rep["errorSignature"]))
             self.assertEqual(rep["queueDepth"], payload["queue_depth"])
             self.assertEqual(rep["version"], "0.1")
             self.assertNotIn("clock_skew_tolerance_s", rep)

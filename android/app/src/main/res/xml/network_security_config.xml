@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Debug: allow cleartext for local development -->
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+
+    <!-- Production: enforce HTTPS and cert pinning for central telemetry gateway -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- Local network discovery (mDNS, etc.) - cleartext allowed for local -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="true">127.0.0.1</domain>
+        <domain includeSubdomains="true">10.0.0.0/8</domain>
+        <domain includeSubdomains="true">172.16.0.0/12</domain>
+        <domain includeSubdomains="true">192.168.0.0/16</domain>
+        <domain includeSubdomains="true">169.254.0.0/16</domain>
+        <domain includeSubdomains="true">.local</domain>
+    </domain-config>
+
+    <!-- Central telemetry gateway - cert pinning (SEC-2) -->
+    <!-- Replace with actual gateway domain and pins when deployed -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">telemetry.wasl.local</domain>
+        <pin-set expiration="2027-12-31">
+            <!-- Add SHA-256 pins here when gateway cert is known -->
+            <!-- <pin digest="SHA-256">BASE64_ENCODED_PIN</pin> -->
+        </pin-set>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

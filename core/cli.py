@@ -57,6 +57,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("init", help="Create a new device identity (keys + self-signed cert)")
     p.add_argument("--data-dir", required=True, help="Directory to store device data")
     p.add_argument("--name", required=True, help="Human-readable device name")
+    p.add_argument("--keystore-backend", default="auto", choices=["auto", "android", "dpapi", "libsecret", "file"],
+                   help="Keystore backend (default: auto)")
+    p.add_argument("--simulation", action="store_true", default=True, help="Run in simulation mode (default: on)")
+    p.add_argument("--no-simulation", action="store_false", dest="simulation", help="Disable simulation mode")
 
     p = sub.add_parser("daemon", help="Start the WASL daemon (transfer + discovery + telemetry)")
     p.add_argument("--data-dir", required=True, help="Device data directory")
@@ -64,6 +68,10 @@ def main(argv=None) -> int:
     p.add_argument("--control-port", type=int, default=22002, help="Local control port (default: 22002)")
     p.add_argument("--discovery-port", type=int, default=22003, help="Discovery UDP port (default: 22003)")
     p.add_argument("--receive-root", default=None, help="Root directory for received files")
+    p.add_argument("--keystore-backend", default="auto", choices=["auto", "android", "dpapi", "libsecret", "file"],
+                   help="Keystore backend (default: auto)")
+    p.add_argument("--simulation", action="store_true", default=True, help="Run in simulation mode (default: on)")
+    p.add_argument("--no-simulation", action="store_false", dest="simulation", help="Disable simulation mode")
 
     # Status/query
     sub.add_parser("status", help="Show daemon status (device, peers, jobs, telemetry, relay)")
@@ -184,7 +192,7 @@ def main(argv=None) -> int:
 
     if args.command == "init":
         from .identity import create_identity
-        ident = create_identity(args.data_dir, args.name)
+        ident = create_identity(args.data_dir, args.name, args.keystore_backend, args.simulation)
         return _emit({"ok": True, "device_id": ident.device_id, "name": ident.name,
                       "fingerprint": ident.fingerprint, "data_dir": str(args.data_dir)})
     if args.command == "daemon":
@@ -192,7 +200,9 @@ def main(argv=None) -> int:
         daemon_main(["--data-dir", args.data_dir, "--tls-port", str(args.tls_port),
                      "--control-port", str(args.control_port),
                      "--discovery-port", str(args.discovery_port)] +
-                    (["--receive-root", args.receive_root] if args.receive_root else []))
+                    (["--receive-root", args.receive_root] if args.receive_root else []) +
+                    ["--keystore-backend", args.keystore_backend] +
+                    (["--simulation"] if args.simulation else ["--no-simulation"]))
         return 0
 
     cmd_map = {

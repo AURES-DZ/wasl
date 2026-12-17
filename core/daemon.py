@@ -33,16 +33,24 @@ def _parse_addr(addr: str):
 
 
 class DeviceDaemon:
-    def __init__(self, data_dir: str, tls_port: int, control_port: int,
-                 discovery_port: int, receive_root: str | None = None):
+    def __init__(
+        self,
+        data_dir: str,
+        tls_port: int,
+        control_port: int,
+        discovery_port: int,
+        receive_root: str | None = None,
+        keystore_backend: str = "auto",
+        simulation: bool = True,
+    ):
         self.data_dir = Path(data_dir)
-        self.identity = idmod.load_identity(self.data_dir)
+        self.identity = idmod.load_identity(self.data_dir, keystore_backend=keystore_backend, simulation=simulation)
         self.tls_port = tls_port
         self.control_port = control_port
         self.discovery_port = discovery_port
         self.receive_root = Path(receive_root) if receive_root else self.data_dir / "received"
         self.receive_root.mkdir(parents=True, exist_ok=True)
-        self.store = Store(self.data_dir)
+        self.store = Store(self.data_dir, keystore_backend=keystore_backend, simulation=simulation)
         if not self.store.get_setting("receive_root"):
             self.store.set_setting("receive_root", str(self.receive_root))
         else:
@@ -1001,9 +1009,13 @@ def main(argv=None):
     ap.add_argument("--control-port", type=int, default=22002)
     ap.add_argument("--discovery-port", type=int, default=22003)
     ap.add_argument("--receive-root", default=None)
+    ap.add_argument("--keystore-backend", default="auto", choices=["auto", "android", "dpapi", "libsecret", "file"])
+    ap.add_argument("--simulation", action="store_true", default=True)
     args = ap.parse_args(argv)
     daemon = DeviceDaemon(args.data_dir, args.tls_port, args.control_port,
-                          args.discovery_port, args.receive_root)
+                          args.discovery_port, args.receive_root,
+                          keystore_backend=args.keystore_backend,
+                          simulation=args.simulation)
     daemon.start()
     try:
         while True:

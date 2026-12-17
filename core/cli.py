@@ -4,7 +4,7 @@ Run from the repository root, e.g.:
   python3 -m core.cli init --data-dir devices-sim/a --name "Laptop"
   python3 -m core.cli daemon --data-dir devices-sim/a --tls-port 22011 \
       --control-port 22012 --discovery-port 22013
-  python3 -m core.cli --control 127.0.0.1:22012 status
+  python3 -m core.cli --control 127.0.0.1:22002 status
 """
 from __future__ import annotations
 
@@ -34,111 +34,151 @@ def _emit(resp: dict) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="wasl")
+    ap = argparse.ArgumentParser(
+        prog="wasl",
+        description="WASL (وَصْل) — Local-first secure device transfer/sync",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Command groups:\n"
+            "  Device setup:   init, daemon\n"
+            "  Status/query:   status, peers, notifications, job, network-log, discovery-log\n"
+            "  Pairing:        make-qr, pair-scan, revoke\n"
+            "  Transfer:       send, approve, pause, resume, resolve-conflict, set-peer-addr\n"
+            "  Environment:    set-env, set-zero-cloud, set-relay\n"
+            "  Telemetry:      set-telemetry, telemetry-export-now, set-diagnostics\n"
+            "  Measurement:    set-measure-candidate, measure-record\n"
+        ),
+    )
     ap.add_argument("--control", default="127.0.0.1:22002",
                     help="loopback control address of a running daemon")
-    sub = ap.add_subparsers(dest="command", required=True)
+    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    p = sub.add_parser("init")
-    p.add_argument("--data-dir", required=True)
-    p.add_argument("--name", required=True)
+    # Device setup
+    p = sub.add_parser("init", help="Create a new device identity (keys + self-signed cert)")
+    p.add_argument("--data-dir", required=True, help="Directory to store device data")
+    p.add_argument("--name", required=True, help="Human-readable device name")
 
-    p = sub.add_parser("daemon")
-    p.add_argument("--data-dir", required=True)
-    p.add_argument("--tls-port", type=int, default=22001)
-    p.add_argument("--control-port", type=int, default=22002)
-    p.add_argument("--discovery-port", type=int, default=22003)
-    p.add_argument("--receive-root", default=None)
+    p = sub.add_parser("daemon", help="Start the WASL daemon (transfer + discovery + telemetry)")
+    p.add_argument("--data-dir", required=True, help="Device data directory")
+    p.add_argument("--tls-port", type=int, default=22001, help="TLS listener port (default: 22001)")
+    p.add_argument("--control-port", type=int, default=22002, help="Local control port (default: 22002)")
+    p.add_argument("--discovery-port", type=int, default=22003, help="Discovery UDP port (default: 22003)")
+    p.add_argument("--receive-root", default=None, help="Root directory for received files")
 
-    sub.add_parser("status")
-    sub.add_parser("peers")
-    sub.add_parser("notifications")
+    # Status/query
+    sub.add_parser("status", help="Show daemon status (device, peers, jobs, telemetry, relay)")
+    sub.add_parser("peers", help="List paired peers with trust levels and last-seen")
+    sub.add_parser("notifications", help="List unread notifications")
 
-    p = sub.add_parser("make-qr")
-    p.add_argument("--addr", default=None)
-    p.add_argument("--ttl", type=int, default=600)
+    p = sub.add_parser("job", help="Show detailed job status by ID")
+    p.add_argument("--job-id", required=True, help="Job ID to inspect")
 
-    p = sub.add_parser("pair-scan")
-    p.add_argument("--qr-file", default=None)
-    p.add_argument("--qr-text", default=None)
-    p.add_argument("--decline", action="store_true")
+    p = sub.add_parser("network-log", help="Show recent network events (connects, disconnects, errors)")
+    p.add_argument("--limit", type=int, default=200, help="Max events to show (default: 200)")
 
-    p = sub.add_parser("revoke")
-    p.add_argument("--peer-fp", required=True)
+    p = sub.add_parser("discovery-log", help="Show discovery events for a specific job")
+    p.add_argument("--job-id", required=True, help="Job ID to show discovery log for")
 
-    p = sub.add_parser("send")
-    p.add_argument("--peer-fp", required=True)
-    p.add_argument("--path", action="append", required=True, dest="paths")
-    p.add_argument("--dest-dir", required=True)
-    p.add_argument("--policy", default="when_available")
-    p.add_argument("--priority", default="normal")
+    # Pairing
+    p = sub.add_parser("make-qr", help="Generate a QR pairing payload")
+    p.add_argument("--addr", default=None, help="Override address (default: daemon TLS address)")
+    p.add_argument("--ttl", type=int, default=600, help="TTL in seconds (default: 600)")
 
-    p = sub.add_parser("job")
-    p.add_argument("--job-id", required=True)
+    p = sub.add_parser("pair-scan", help="Scan a QR code to pair with a peer")
+    p.add_argument("--qr-file", default=None, help="Path to file containing QR text")
+    p.add_argument("--qr-text", default=None, help="QR text directly (mutually exclusive with --qr-file)")
+    p.add_argument("--decline", action="store_true", help="Decline the pairing instead of accepting")
 
-    p = sub.add_parser("approve")
-    p.add_argument("--job-id", required=True)
+    p = sub.add_parser("revoke", help="Revoke trust for a peer (blocks future transfers)")
+    p.add_argument("--peer-fp", required=True, help="Peer fingerprint (64 hex chars)")
 
-    p = sub.add_parser("pause")
-    p.add_argument("--job-id", required=True)
+    # Transfer
+    p = sub.add_parser("send", help="Queue a new outbound transfer job")
+    p.add_argument("--peer-fp", required=True, help="Target peer fingerprint (64 hex chars)")
+    p.add_argument("--path", action="append", required=True, dest="paths",
+                   help="File or directory path(s) to send (repeat for multiple)")
+    p.add_argument("--dest-dir", required=True, help="Destination directory on peer")
+    p.add_argument("--policy", default="when_available",
+                   choices=["immediately", "when_available", "wifi_only", "charging_only", "night_sync", "manual_approval"],
+                   help="Scheduling policy (default: when_available)")
+    p.add_argument("--priority", default="normal", choices=["low", "normal", "high"],
+                   help="Job priority (default: normal)")
 
-    p = sub.add_parser("resume")
-    p.add_argument("--job-id", required=True)
+    p = sub.add_parser("approve", help="Approve a pending manual-approval job")
+    p.add_argument("--job-id", required=True, help="Job ID to approve")
 
-    p = sub.add_parser("resolve-conflict")
-    p.add_argument("--job-id", required=True)
-    p.add_argument("--choice", choices=["keep_both", "replace", "keep_existing"],
-                   default="keep_both")
-    p.add_argument("--file-idx", type=int, default=None)
+    p = sub.add_parser("pause", help="Request pause of a running/queued job (stops at segment boundary)")
+    p.add_argument("--job-id", required=True, help="Job ID to pause")
 
-    p = sub.add_parser("set-env")
-    p.add_argument("--network-kind", dest="network_kind", default=None)
-    p.add_argument("--charging", default=None)
-    p.add_argument("--night-start", dest="night_start", default=None)
-    p.add_argument("--night-end", dest="night_end", default=None)
+    p = sub.add_parser("resume", help="Resume a paused job")
+    p.add_argument("--job-id", required=True, help="Job ID to resume")
 
-    p = sub.add_parser("set-zero-cloud")
-    p.add_argument("--enabled", choices=["on", "off"], default="on")
+    p = sub.add_parser("resolve-conflict", help="Resolve a file conflict on receiver side")
+    p.add_argument("--job-id", required=True, help="Job ID with conflict")
+    p.add_argument("--choice", choices=["keep_both", "replace", "keep_existing"], default="keep_both",
+                   help="Conflict resolution: keep_both (default), replace, or keep_existing")
+    p.add_argument("--file-idx", type=int, default=None, help="Specific file index (default: all conflicts)")
 
-    p = sub.add_parser("set-measure-candidate")
-    p.add_argument("--value", required=True,
-                   choices=["off", "mtls-tcp", "quinn", "iroh"])
+    p = sub.add_parser("set-peer-addr", help="Manually set/update a peer's address (bypasses discovery)")
+    p.add_argument("--peer-fp", required=True, help="Peer fingerprint (64 hex chars)")
+    p.add_argument("--addr", required=True, help="Address in host:port format")
 
-    p = sub.add_parser("measure-record")
-    p.add_argument("--record-file", required=True)
+    # Environment
+    p = sub.add_parser("set-env", help="Set environment conditions for scheduling (network, charging, night window)")
+    p.add_argument("--network-kind", dest="network_kind", default=None,
+                   help="Network kind: wifi, ethernet, metered, vpn, unknown")
+    p.add_argument("--charging", default=None, choices=["true", "false"],
+                   help="Whether device is charging (true/false)")
+    p.add_argument("--night-start", dest="night_start", default=None,
+                   help="Night window start HH:MM (e.g., 22:00)")
+    p.add_argument("--night-end", dest="night_end", default=None,
+                   help="Night window end HH:MM (e.g., 06:00)")
 
-    p = sub.add_parser("set-diagnostics")
-    p.add_argument("--tool", required=True, choices=["transfer", "sync", "git"])
-    p.add_argument("--on", dest="enabled", action="store_true")
-    p.add_argument("--off", dest="enabled", action="store_false")
+    p = sub.add_parser("set-zero-cloud", help="Enable/disable Zero-Cloud mode (default: on)")
+    p.add_argument("--enabled", choices=["on", "off"], default="on",
+                   help="Zero-Cloud: only LAN/direct peers, no rendezvous/relay")
 
-    p = sub.add_parser("set-telemetry")
-    p.add_argument("--addr", default=None)
+    p = sub.add_parser("set-relay", help="Configure relay/rendezvous settings")
+    p.add_argument("--policy", default=None, choices=["forbidden", "allow", "prefer"],
+                   help="Relay policy: forbidden (default), allow, prefer")
+    p.add_argument("--rendezvous-enabled", dest="rendezvous_enabled", default=None, choices=["true", "false"],
+                   help="Enable rendezvous discovery")
+    p.add_argument("--rendezvous-addr", dest="rendezvous_addr", default=None,
+                   help="Rendezvous server address (host:port)")
+    p.add_argument("--relay-enabled", dest="relay_enabled", default=None, choices=["true", "false"],
+                   help="Enable relay transport")
+    p.add_argument("--relay-addr", dest="relay_addr", default=None,
+                   help="Relay server address (host:port)")
+    p.add_argument("--relay-self-hosted", dest="relay_self_hosted", default=None, choices=["true", "false"],
+                   help="Whether relay is self-hosted")
+
+    # Telemetry
+    p = sub.add_parser("set-telemetry", help="Configure telemetry export (aggregated, encrypted, low-priority)")
+    p.add_argument("--addr", default=None, help="Telemetry collector address (host:port)")
     p.add_argument("--policy", default=None,
-                   choices=["when_available", "wifi_only", "charging_only"])
-    p.add_argument("--ttl-hours", dest="ttl_hours", default=None)
-    p.add_argument("--window-hours", dest="window_hours", default=None)
-    p.add_argument("--interval-hours", dest="interval_hours", default=None)
+                   choices=["when_available", "wifi_only", "charging_only"],
+                   help="Export scheduling policy (default: when_available)")
+    p.add_argument("--ttl-hours", dest="ttl_hours", default=None, type=int,
+                   help="Job TTL in hours (>=0)")
+    p.add_argument("--window-hours", dest="window_hours", default=None, type=int,
+                   help="Export window in hours (>=0)")
+    p.add_argument("--interval-hours", dest="interval_hours", default=None, type=int,
+                   help="Export interval in hours (>=0)")
 
-    sub.add_parser("telemetry-export-now")
+    sub.add_parser("telemetry-export-now", help="Trigger immediate telemetry export (bypasses scheduling)")
 
-    p = sub.add_parser("set-relay")
-    p.add_argument("--policy", default=None)
-    p.add_argument("--rendezvous-enabled", dest="rendezvous_enabled", default=None)
-    p.add_argument("--rendezvous-addr", dest="rendezvous_addr", default=None)
-    p.add_argument("--relay-enabled", dest="relay_enabled", default=None)
-    p.add_argument("--relay-addr", dest="relay_addr", default=None)
-    p.add_argument("--relay-self-hosted", dest="relay_self_hosted", default=None)
+    p = sub.add_parser("set-diagnostics", help="Enable/disable per-tool diagnostics (transfer/sync/git)")
+    p.add_argument("--tool", required=True, choices=["transfer", "sync", "git"])
+    p.add_argument("--on", dest="enabled", action="store_true", help="Enable diagnostics for tool")
+    p.add_argument("--off", dest="enabled", action="store_false", help="Disable diagnostics for tool")
 
-    p = sub.add_parser("set-peer-addr")
-    p.add_argument("--peer-fp", required=True)
-    p.add_argument("--addr", required=True)
+    # Measurement
+    p = sub.add_parser("set-measure-candidate", help="Set transport candidate for measurement (default: off)")
+    p.add_argument("--value", required=True, choices=["off", "mtls-tcp", "quinn", "iroh"],
+                   help="Candidate: off (default), mtls-tcp, quinn, iroh")
 
-    p = sub.add_parser("network-log")
-    p.add_argument("--limit", type=int, default=200)
-
-    p = sub.add_parser("discovery-log")
-    p.add_argument("--job-id", required=True)
+    p = sub.add_parser("measure-record", help="Submit a P2-A measurement record (validated & sanitized)")
+    p.add_argument("--record-file", required=True, help="Path to JSON file with measurement record")
 
     args = ap.parse_args(argv)
 

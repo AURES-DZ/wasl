@@ -448,24 +448,57 @@ class DeviceDaemon:
             return {"ok": True, "device_id": self.identity.device_id,
                     "name": self.identity.name, "fingerprint": self.identity.fingerprint}
         if cmd == "status":
-            return {"ok": True, "device_id": self.identity.device_id,
-                    "name": self.identity.name, "fingerprint": self.identity.fingerprint,
+            # New grouped structure (RA-5) + backward-compat flat keys
+            zero_cloud = store.get_setting("zero_cloud", "1")
+            measure_candidate = store.get_setting("measure_candidate", "off")
+            relay_policy = store.get_setting("relay_policy", "forbidden")
+            network_kind = store.get_setting("network_kind")
+            internet_reachable = store.get_setting("internet_reachable")
+            return {"ok": True,
+                    # Backward-compat flat keys (tests depend on these)
+                    "device_id": self.identity.device_id,
+                    "name": self.identity.name,
+                    "fingerprint": self.identity.fingerprint,
                     "fingerprint_grouped": idmod.group_fingerprint(self.identity.fingerprint),
-                    "zero_cloud": store.get_setting("zero_cloud", "1"),
-                    "measure_candidate": store.get_setting("measure_candidate", "off"),
+                    "zero_cloud": zero_cloud,
+                    "measure_candidate": measure_candidate,
+                    "relay_policy": relay_policy,
+                    "network_kind": network_kind,
+                    "internet_reachable": internet_reachable,
+                    "receive_root": str(self.receive_root),
+                    "recovered_on_boot": self.recovered,
+                    # New grouped structure for readability
+                    "device": {
+                        "device_id": self.identity.device_id,
+                        "name": self.identity.name,
+                        "fingerprint": self.identity.fingerprint,
+                        "fingerprint_grouped": idmod.group_fingerprint(self.identity.fingerprint),
+                    },
+                    "discovery": {
+                        "zero_cloud": zero_cloud,
+                        "measure_candidate": measure_candidate,
+                    },
                     "telemetry": {
                         "diag": {t: telem.tool_effective(store, t) for t in telem.TOOLS},
-                        "zero_cloud_blocks": store.get_setting("zero_cloud", "1") == "1",
+                        "zero_cloud_blocks": zero_cloud == "1",
                         "addr_configured": bool(store.get_setting("telemetry_addr", "")),
                         "pending": len(telem.pending_telemetry_jobs(store)),
                         "last_export_at": store.get_setting("telemetry_last_export_at", "0"),
                         "payload_cap_bytes": telem.PAYLOAD_CAP_BYTES,
                     },
-                    "relay_policy": store.get_setting("relay_policy", "forbidden"),
-                    "network_kind": store.get_setting("network_kind"),
-                    "internet_reachable": store.get_setting("internet_reachable"),
-                    "receive_root": str(self.receive_root),
-                    "recovered_on_boot": self.recovered,
+                    "relay": {
+                        "policy": relay_policy,
+                    },
+                    "network": {
+                        "kind": network_kind,
+                        "internet_reachable": internet_reachable,
+                    },
+                    "storage": {
+                        "receive_root": str(self.receive_root),
+                    },
+                    "runtime": {
+                        "recovered_on_boot": self.recovered,
+                    },
                     "jobs": [self._job_view(j) for j in store.list_jobs()],
                     "peers": store.list_peers(),
                     "notifications_unread": len(store.list_notifications(unread_only=True))}

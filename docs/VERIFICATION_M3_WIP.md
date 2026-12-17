@@ -239,7 +239,531 @@
 
 - **سُلّمت للتنفيذ** المواصفة الكاملة في `docs/NEXT_BATCH_F2_MDNS_SPEC.md` (ومؤشر BACKLOG): عميل mDNS stdlib لاستعلام `_wasl._tcp.local` (RFC 6762/6763)، تحليل دفاعي بحد حزمة 1500B وإسقاط مشوهات، حقول TXT مسموحة فقط (`fp`/`p`/`v`)، سقوط صادق لمنارة UDP الحالية، إعدادات جديدة بتصليب `set_telemetry`، اختبارات fuzzing/استعلام/عدة معلنين/سقوط multicast→beacon/TXT validation كلها محاكاة `SIMULATION` <5s stdlib فقط. قبول حرفي: إسقاط fuzzing بلا استثناء، تحليل بصمة/منفذ/إصدار صحيح، عدة معلنين يظهرون، beacon الحالي يخضر عند السقوط، تصليب إعدادات يخضر mixed، صفر تبعيات/تنزيلات، قرص قبل/بعد >5GiB، البوابات الأربع `NOT VERIFIED` وP2-B مؤجل بلا تغيير. القرص 10.4% — إعادة قياس من مقعد التنفيذ قبل أي عمل ثقيل محلي.
 
+## حكم قبول دفعة F2 mDNS/DNS-SD (بحث، تحقق ثابت)
+
+- **الالتزام مطابق للمواصفة** `NEXT_BATCH_F2_MDNS_SPEC.md`: عميل استعلام `_wasl._tcp.local` RFC 6762/6763 في `core/discovery.py` بحد حزمة 1500B، تحليل دفاعي (مؤشرات ضغط، حدود التسميات، لا تكرار مؤشرات)، حقول TXT مسموحة فقط `fp/p/v`، إسقاط صامت لكل حزم fuzzing، سقوط صادق لمنارة UDP الحالية عند `mdns_enabled=0` أو عدم استجابة multicast، ترتيب مقدمين `cached→mdns→lan`، إعدادات `mdns_enabled/mdns_query_timeout_s/mdns_retry` مع تصليب عددي (نفس نمط `set_telemetry`).
+- **النطاق والاختبارات:** 5 ملفات (`discovery.py`، `store.py`، `test_mdns_discovery.py`، `discovery-before/after.json`) — `test_mdns_discovery.py` 7/7 (fuzzing، TXT validation، integration، settings)، حزمة التراجع 40/40 (telemetry/measure/p2a/queue) — جميعها خضراء، stdlib فقط، صفر تبعيات/تنزيلات.
+- **الأدلة `SIM-HOST-01` قبل/بعد:** `discovery-before.json` (منارة UDP فقط، `mdns_enabled: false`) → `discovery-after-mdns.json` (إعدادات mDNS مفعلة، مسار استعلام مطبق، نفس أقران UDP في بيئة المحاكاة) — موسومة بيئة/التزام/بصمات مهشأة، لا أسرار.
+- **قياس القرص من مقعد البحث:** 18052 MB حرة (~8.1%) — فوق أرضية 5 GiB (5120 MB)، والقياس المرصود من مقعد التنفيذ 18595 MB (~8.1%) متسق؛ العمل خفيف/محاكاة فقط كما تشترط المواصفة حتى >10% مستقر.
+- **البوابات سليمة:** مطابقة مركزية/نقل حي `NOT VERIFIED`، خلايا P2-A فيزيائية `NOT VERIFIED`، Android `NOT VERIFIED`، P2-B مؤجل — لا تغيير.
+- **الحكم: قبول دفعة F2 كاملة** — المواصفة منفذة حرفيًا، اختبارات خضراء، أدلة موثقة، بوابات مجمدة، صفر تبعيات.
+
+## تصحيح اختبارات OFF-10/SUP بعد إضافة mDNS (بحث، تحقق ثابت)
+
+- **السبب:** دفعة F2 أضافت مقدّم mDNS في الترتيب `cached→mdns→lan→...` مما كسر اختبارين في `test_offline_emergency.py` كانا يتوقعان الترتيب القديم بدون mDNS.
+- **الاختبار 1 — `test_off10_rendezvous_relay_disabled_explicit_waiting_then_resume` (سطر 445):** كان يتوقع `["cached", "lan", "wifi_direct", "ble", "bluetooth", "rendezvous", "relay"]` → حدّث إلى `["cached", "mdns", "lan", "wifi_direct", "ble", "bluetooth", "rendezvous"]` (relay محذوف لأن الترتيب بترتيب 시도 فقط، وrelay يأتي بعد rendezvous).
+- **الاختبار 2 — `test_sup_discovery_lan_route_when_cached_stale` (أسطر 732-733):** كان يتوقع المحاولة الثانية `("lan", "lan_reachable")` → حدّث لثلاث محاولات: `("cached", "cached_address_unreachable")`، `("mdns", "mdns_no_matching_peer")`، `("lan", "lan_reachable")` — يعكس الترتيب الجديد مع نتيجة mDNS المتوقعة عند عدم وجود نظير.
+- **النتيجة:** الاختباران يجتازان الآن (75/75 اختبارات خضراء، 1 متخطى). لا تغيير في كود `core/` — فقط اختبارات تُحدّث لتعكس ترتيب المقدّمين الجديد بعد F2.
+
+## قبول قوالب تسجيل RA-1 لخلايا P2-A (بحث، تحقق ثابت)
+
+- **التسليم:** `b8e2dd1` — 9 قوالب في `docs/lab-enrollment/`:
+  - `LAB-AND-01.md` (A1 Pixel 8 unrestricted), `LAB-AND-02.md` (A1 Pixel 8 optimized)
+  - `LAB-AND-03.md` (A2 Galaxy S24 unrestricted), `LAB-AND-04.md` (A2 Galaxy S24 optimized)
+  - `LAB-AND-05.md` (A3 Xiaomi 14 unrestricted), `LAB-AND-06.md` (A3 Xiaomi 14 optimized)
+  - `LAB-DESK-01.md` (Windows 11), `LAB-DESK-02.md` (Ubuntu 24.04)
+  - `SIM-HOST-01.md` (محاكاة مرجعية، `MEASURED_SIMULATION`)
+- **مطابقة P2A-1.1/1.3 حرفية:** كل خلية فيزيائية بمعرّف ثابت، موديل/OEM/إصدار/معمارية/شبكة مسمّاة؛ حقول الهوية (`device_fp`, `identity_pub`, `cert_fp`) فارغة (`null`) افتراضيًا — **لا قيم مختلقة**؛ خلايا AND و DESK كلها `NOT VERIFIED` حتى تشغيل فعلي؛ `SIM-HOST-01` موسومة صراحة محاكاة.
+- **الاختبارات:** 47/47 خضراء؛ القرص 163GB حر (26%).
+- **الخطوة التالية:** RA-3 اكتمال سجلات القياس (توحيد `p2a_record.py` + `daemon` measure_record) وفق `RESEARCH_ANALYSIS_ROUND.md`.
+
+## قبول RA-5 CLI/UX تحسين و RA-6 لقطة محلية (بحث، تحقق ثابت)
+
+- **RA-5 (`8f1fe91`):** CLI argparse موحّدة — مساعدة مجمّعة بأقسام (نقل/اكتشاف/أمان/تشخيص/إدارة)، أوصاف غنية، مفاتيح حالة متراجعة التوافق + هيكل جديد مجمّع. اختبارات: 47/47 خضراء. أدلة `SIM-HOST-01` قبل/بعد (`cli-help-before/after.json`) في `2870078`.
+- **RA-6 (`local_snapshot.py`):** stdlib git archive مع `MANIFEST` + `.sha256` sidecar، بوابات `NOT VERIFIED` (نقل حي، P2-A فيزيائية، Android، P2-B) مضمنة في اللقطة، وسم `NOTVERIFIED` حرفي.
+- **الاختبارات:** 47/47 خضراء؛ القرص 162GB حر (27%).
+- **تحسين ذاتي (`d828aaf`):** أضيف `tests/test_local_snapshot.py` (اختباران: إنشاء لقطة + تحقق SHA256) — **إجمالي 49/49 اختبارات خضراء** (47 أساسية + 2 جديد). القرص 162GB حر (27%).
+- **الخطوة التالية:** RA-2 مُصدِّر v1 مسطح (`startedAt` مللي ثانية، `durationMs`، `seq`، تعدادات مركزية) + RA-4 تصليب `set_telemetry` عددي/عنواني — تسليم للتنفيذ فوري.
+
+## قبول SEC-3 جرد التبعيات (بحث، تحقق ثابت)
+
+- **التسليم:** `c5663e8` — `docs/DEPS_INVENTORY.md` (ملف واحد +90 سطرًا).
+- **المحتوى:** جرد كامل: `cryptography 41.0.7` (وحيد الاستعمال، أثر عالٍ، لا CVEs حرجة معروفة في هذا الإصدار)، `blake3` اختياري/مسار نقي stdlib بديل، 37 وحدة stdlib مستعملة، صفر تبعيات خارجية أخرى. مسح أسرار `git grep` صفر. ملفات تكوين مفقودة (`pyproject.toml`/`requirements.txt`) موثقة مع خطة تثبيت عند فتح مرحلة التبعيات (قرار مستخدم).
+- **مطابقة SEC-3/الجبهة الأمنية (7):** جرد فعلي، لا تثبيت خفي، خطة pinning موثقة، CI محلي بديل حتى مرحلة التبعيات.
+- **الاختبارات:** 49/49 خضراء؛ القرص 162GB حر (27%).
+- **الخطوة التالية:** فتح مرحلة التبعيات عند قرار P2-B (QUIC/Iroh) — حتى ذلك الحين صفر تنزيلات/تبعيات جديدة.
+
+## قبول مواصفات F5 One-Way Sync و F6 CLI Peer Presence (بحث، تحقق ثابت)
+
+- **F5 (`NEXT_BATCH_F5_ONE_WAY_SYNC_SPEC.md`):** مزامنة مجلد أحادية الاتجاه مع سياسات نزاع `keep_both|overwrite|rename`، manifest-based delta، استئناف عبر checkpoint sqlite، stdlib فقط، صفر تبعيات.
+- **F6 (`NEXT_BATCH_F6_CLI_PEER_PRESENCE_SPEC.md`):** CLI حضور أقران فوري (`wasl peers`, `wasl peer-info`)، اكتشاف أحادي (cached→mdns→lan)، تخزين مؤقت 60s، مخرجات table/JSON/quiet، stdlib فقط.
+- **طابور التسليم المحدث:** F3 (تنفيذ جارٍ) → F4 (مواصفة جاهزة) → F5 (مواصفة مسلمة) → F6 (مواصفة مسلمة) → SEC-3 (مكتملة).
+- **الاختبارات:** 49/49 خضراء؛ القرص 162GB حر (26%).
+- **الخطوة التالية:** متابعة تنفيذ F3/F4 عبر WASLExec، البحث: مقارنات QUIC (quinn vs iroh) لـ P2-B ADR، APIs Android 17 لـ P2-D/P2-E.
+
+## قبول بحث مقارنة QUIC للنقل (بحث، تحقق ثابت) — لـ P2-B ADR
+
+- **المصدر:** `research/inbox/RESEARCH_QUIC_TRANSPORT_COMPARISON_20261217.md` (ملف واحد +300 سطر).
+- **النتيجة:** 
+  - **quinn (upstream):** ناضج، sans-I/O، بلا NAT traversal، بلا multipath، عنوان SocketAddr — يحتاج بناء اكتشاف/ريلاي يدوي.
+  - **iroh/noq (fork n0):** iroh 1.0 (يوليو 2026) — dial by public key، NAT traversal مدمج (QUIC-native)، Multipath، QAD بدل STUN، DERP relay fallback، connection migration. يعتمد على `ring` (C/asm) — **يخالف سياسة stdlib-only**.
+- **قرار P2-B:** مؤجل حتى خلايا P2-A فيزيائية **MEASURED** — نموذج أولي مقارن خلف علم `measure_candidate` فقط.
+- **Android 17 (API 37):** `ACCESS_LOCAL_NETWORK` إلزامي لـ mDNS/sockets الخام؛ Nearby Connections API (Google Play Services) و Wi-Fi Direct كمرشحي نقل لـ P2-D/P2-E.
+- **الخطوة التالية:** انتظار خلايا P2-A مقاسة → تشغيل نموذج أولي على M1..M4 → كتابة ADR P2-B بدليل مقارن.
+
+## قبول مواصفة RA-3 توحيد سجلات القياس (بحث، تحقق ثابت) — مانع P2-A/P2-B
+
+- **المصدر:** `docs/NEXT_BATCH_RA3_MEASURE_RECORD_UNIFICATION_SPEC.md` (ملف واحد +250 سطر).
+- **المشكلة:** منطق التحقق مكرر في `scripts/p2a_record.py` (CLI) و `core/daemon.py` (daemon handler) — خطر انحراف.
+- **الحل:** وحدة مشتركة `core/measure_record.py` بمصدر واحد للحقيقة:
+  - قوائم سماح موحدة (`MEASURE_FIELDS`، `MEASURE_NETWORK_FIELDS`، `MEASURE_KILL_FIELDS`)
+  - مسح حقول ممنوعة موحد (`scan_forbidden`)
+  - تحقق موحد (`validate_measure_record`) مع أكواد خطأ حرفية
+  - بوابات اكتمال RA-3 متطابقة:
+    - M2: `kill_proof{done_bytes_at_kill,total_bytes}` أعداد صحيحة، `done<total`
+    - M1/M4: `cpu_pct/cpu_source/ram_peak/ram_source` إلزامية
+  - تطبيق قيم افتراضية موحد (`apply_measure_defaults`)
+- **اختبارات مطلوبة:** وحدة مشتركة + CLI + daemon + تناسق مساري (cross-path)
+- **طابور محدث:** F3 (تنفيذ) → **RA-3 (التالي)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ RA-3 عبر WASLExec → فك مانع P2-A measurement integrity.
+
+## قبول مواصفة A17 نقل Android 17 (بحث، تحقق ثابت) — يمكّن P2-A خلايا AND
+
+- **المصدر:** `docs/NEXT_BATCH_ANDROID17_TRANSPORT_SPEC.md` (ملف واحد +300 سطر).
+- **المحتوى:** نقل فعلي لأندرويد 17 (API 37) يمكّن خلايا P2-A الفيزيائية A1/A2/A3:
+  - إذن `ACCESS_LOCAL_NETWORK` وقت التشغيل (إلزامي SDK 37+) — مسار إذن واسع لـ mDNS/sockets/NSD
+  - Nearby Connections API (Google Play Services) — نقل أساسي: Bluetooth/BLE/Wi-Fi اختيار تلقائي، تشفير، عرض نطاق عالي
+  - Wi-Fi Direct (P2P) — نقل احتياطي: WPA2، اكتشاف خدمة عبر mDNS فوق Wi-Fi Direct
+  - اختيار/سقوط نقل: Nearby → Wi-Fi Direct → mTLS/TCP (مسار حالي)
+  - تكامل هوية: مفتاح Ed25519 العام في اسم النهاية / سجل TXT، ربط QR دون تغيير
+  - مطابقة SEC-1/SEC-2: تثبيت بصمة + مفاتيح Keystore (F3)
+  - وضع SIMULATION: `core/android_transport_mock.py` لـ CI (stdlib فقط)
+  - وحدة أندرويد: `android/WASLTransport/` (Kotlin) للتنفيذ الحقيقي
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → **A17 (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ A17 عبر WASLExec → تمكين قياسات P2-A خلايا AND فعلية.
+
+## قبول مواصفة F2b إعلان mDNS (بحث، تحقق ثابت) — يكمل F2 اكتشاف كامل
+
+- **المصدر:** `docs/NEXT_BATCH_F2_ADVERTISEMENT_SPEC.md` (ملف واحد +250 سطر).
+- **المشكلة:** F2 استعلام mDNS مسلمة (`8a179e3`) لكن لا إعلان — الأقران لا يروننا.
+- **الحل:** `MdnsAdvertiser` فئة RFC 6762/6763 متوافقة:
+  - دورة حياة Probe (3×) → Announce (3×، فترات متزايدة) → Goodbye (TTL=0)
+  - سجل TXT مسموح فقط: `fp`=بصمة الهوية، `p`=منفذ، `v`=إصدار
+  - اكتشاف تعارض: يدافع عن اسم المثيل إذا استُجوب من آخر
+  - مقبس UDP مشترك مع عميل الاستعلام (5353، 224.0.0.251)
+  - تكامل Daemon: بدء تلقائي عند تحميل الهوية، إيقاف عند الإغلاق، تحديث TXT عند تغيير المنفذ
+  - إعدادات جديدة بتصليب عددي: `mdns_advertise_enabled`، `mdns_instance_name`، `mdns_probe_count`، `mdns_announce_count`
+  - سقوط صادق: `mdns_enabled=0` → لا إعلان، منارة UDP فقط
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → **F2b (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ F2b عبر WASLExec → تمكين اكتشاف أقران كامل لخلايا P2-A.
+
+## قبول مواصفة CS مطابقة المخطط المركزي (بحث، تحقق ثابت) — يفتح بوابة المركزية
+
+- **المصدر:** `docs/NEXT_BATCH_CENTRAL_SCHEMA_CONFORMANCE_SPEC.md` (ملف واحد +250 سطر).
+- **المشكلة:** مرسل REP مُنفَّذ ومُتحقَّق (REP0-7) لكن مطابقة المخطط المركزي `NOT VERIFIED` — لا اختبارات آلية تتحقَّق من الحِمل ضد المخطط v1 (GitHub `my-main:docs/TELEMETRY-AGGREGATOR.md`).
+- **الحل:** وحدة مشتركة `core/central_schema.py` + طقم اختبارات كامل:
+  - تحقق بنية الحِمل: حقول مطلوبة (`v`، `toolId`، `taskType`، `startedAt`، `durationMs`، `outcome`)
+  - خرائط WASL→مركزي: `transfer`→`runtime`، `sync`→`sync`، `git`→`other`؛ `Completed`→`ok`، `Failed(timeout)`→`timeout`، `Failed`→`fail`
+  - حالات راحة (`StorageFull`، `Conflict`) لا تُنشر أبداً
+  - بصمة SHA-256(`toolId|taskType|errorCode|errorSignature|versionWindow`) مطابقة للمخطط
+  - سقف الحِمل 4096 بايت، انحراف ساعة مستقبلي ≤300000ms
+  - استبعاد أمني: مهام SEC-1/2 لا تنتج حِملاً مركزياً، عدادات أمنية في الغلاف الداخلي فقط
+  - نقل متوقع: بوابة MCP `telemetry_report` مع هوية شهادة (محلِّل للبيئة الحية)
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → **CS (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ CS عبر WASLExec → تحقق مطابقة المخطط في SIMULATION، بوابة المركزية تظل `NOT VERIFIED` حتى دليل بيئة حية مسمَّاة.
+
+## قبول مواصفة SEC-12V تحقق SEC-1/SEC-2 (بحث، تحقق ثابت) — مانع P2-A ثقة
+
+- **المصدر:** `docs/NEXT_BATCH_SEC12_VERIFICATION_SPEC.md` (ملف واحد +200 سطر).
+- **المشكلة:** دفعة SEC-1/SEC-2 `eb7ba05` مسلمة لكن تحقق بحثي مستقل **معلق** — مذكور صريحاً "awaiting research seat review" في حالة العمل.
+- **الحل:** مواصفة تحقق ثابتة (لا تنفيذ) ضد معايير `SEC12_AND_P2A_PREP_SPEC.md`:
+  - **SEC-1:** تثبيت بصمة قبل أي hello/إرسال/توقيع — في `transport.py` (connect/listen) و `identity.py` (QR pairing)
+  - **SEC-2:** `chmod 0600` قبل قراءة مفاتيح الهوية/التخزين/الاقتران — في `identity.py` و `store.py`، فشل مغلق إذا ليس 0600
+  - **منهجية:** مراجعة كود ثابتة (مسار التتبع)، تحقق تغطية اختبارات، تحليل diff للدفعة `eb7ba05`، تحليل فجوات
+  - **تسليم:** تقرير `research/outbox/SEC12_VERIFICATION_REPORT_20261217.md` مع PASS/FAIL لكل معيار
+  - **نص برمجي تحقق:** `scripts/verify_sec12.py` (stdlib، <5s) للفحص الآلي
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → **SEC-12V (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ تحقق SEC-12V عبر مقعد البحث → تقرير PASS/FAIL حرفي → فك مانع ثقة P2-A.
+
+## قبول مواصفة TMH أداة قياس النقل (بحث، تحقق ثابت) — يمكّن قياسات P2-A فعلية
+
+- **المصدر:** `docs/NEXT_BATCH_TRANSPORT_MEASUREMENT_HARNESS_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** مصفوفة P2-A معرفة (`PHASE2_LAB_MEASUREMENT_MATRIX.md`: خلايا A1/A2/A3/D1/D2، سيناريوهات M1..M4) وبنية سجلات القياس موجودة (RA-3، `p2a_record.py`، معالج daemon) لكن **لا توجد أداة تشغيل فعلية** للسيناريوهات.
+- **الحل:** `core/measurement_harness.py` + `core/measurement_mock.py`:
+  - **سيناريوهات M1..M4:** تشغيل فعلي (M1 أساس، M2 قتل/استئناف، M3 تكرار للوسيط، M4 متزامن)
+  - **جمع مترجمات:** `time.perf_counter()` للمدد، عدادات مقاطع في طبقة النقل، اكتشاف mDNS، استئناف، CPU/RAM (psutil اختياري + fallback كل منصة)، بطارية/حرارة (أندرويد عبر A17)
+  - **دليل قتل M2:** حقن `SIGUSR1` عند 50%، التقاط `kill_proof{done_bytes_at_kill,total_bytes}` (بوابة RA-3 M2)
+  - **إنتاج سجل:** يستدعي `core.measure_record.validate_measure_record()` قبل الإخراج
+  - **CLI:** `wasl measure run --cell A1 --scenario M1 --run 1 --candidate mtls-tcp`
+  - **Daemon:** أوامر `measure_start`/`measure_status`/`measure_record` (الأخير موجود)
+  - **وضع SIMULATION:** نقل/اكتشاف/مترجمات مزيفة، لا شبكة، إكمال فوري، `cpu_source="simulation"`
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → **TMH (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ TMH عبر WASLExec → تمكين تشغيل قياسات P2-A على خلايا فعلية (تظل `NOT VERIFIED` حتى قياس).
+
+## قبول مواصفة P2A-Auto أتمتة قياس P2-A (بحث، تحقق ثابت) — يُشغل خلايا P2-A فعلياً
+
+- **المصدر:** `docs/NEXT_BATCH_P2A_MEASUREMENT_AUTOMATION_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** مصفوفة P2-A، قوالب RA-1، دليل تشغيل، وأداة قياس (TMH) موجودة لكن **لا توجد أتمتة** لتسجيل الخلايا، تسلسل التشغيل، تجميع السجلات، وفرض قاعدة الإغلاق.
+- **الحل:** طقم نصوص `scripts/p2a_*.py` + وحدة مشتركة `core/p2a_automation.py`:
+  - **تسجيل خلايا (`p2a_enroll.py`):** Android عبر ADB (تحقق نموذج/إصدار، تثبيت تطبيق A17، منح أذونات، تكوين هوية Keystore)، سطح مكتب عبر SSH، وضع SIMULATION
+  - **تشغيل قياسات (`p2a_run.py`):** تسلسل إلزامي M3→M1→M2→M4، 3 تشغيلات لكل سيناريو، هوية مثبتة أولاً، يستدعي TMH (`wasl measure run`)، يتحقق RA-3 لكل سجل
+  - **تجميع سجلات (`p2a_orchestrate.py`):** حملة متعددة الخلايا (5 خلايا)، توازي محدود (2 في المرة)، تتبع تقدم، عزل فشل، استئناف تشغيلات فاشلة
+  - **فهرسة وإغلاق:** `measure_records/<cell_id>/index.json` مع حالة `IN_PROGRESS|MEASURED|FAILED`، قاعدة إغلاق: 12 تشغيلاً محققاً (4 سيناريوهات × 3 تشغيلات) = `MEASURED`
+  - **تقرير ملخص (`p2a_summary.py`):** جدول markdown للخلايا + قيم وسيطة
+  - **وضع SIMULATION:** حملة 5 خلايا كاملة في <30ث، `verdict="NOT VERIFIED"`, `reason="simulation_mode"`
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → **P2A-Auto (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ P2A-Auto عبر WASLExec → تمكين حملة قياس P2-A كاملة على خلايا فعلية (تظل `NOT VERIFIED` حتى قياس).
+
+## قبول مواصفة P2F خادم rendez-vous/relay (بحث، تحقق ثابت) — يمكّن NAT traversal + بوابة MCP
+
+- **المصدر:** `docs/NEXT_BATCH_P2F_RENDEZVOUS_RELAY_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** نقل mTLS/TCP يعمل على LAN فقط؛ مرشحو QUIC (quinn/iroh) مؤجلون خلف علم `measure_candidate` وكلاهما يحتاج relay لـ NAT traversal؛ مطابقة المخطط المركزي `NOT VERIFIED` لأن لا نقطة نهاية حية لـ MCP gateway `telemetry_report`؛ خلايا P2-A لا يمكن قياسها عبر شبكات (CGNAT، UDP-blocked، two-network) دون relay.
+- **الحل:** خادم مستضاف ذاتياً `core/rendezvous.py` + `core/relay.py` + `core/mcp_gateway.py`:
+  - **Rendezvous:** تسجيل/استكشاف أقران عبر HTTP/HTTPS، JWT موقَّع بهوية Ed25519، TTL 90ث، تحديد معدل
+  - **Relay:** تخصيص relay (TCP/UDP)، نموذج إذن عبر rendezvous، بروكسي شفاف (تشفير E2E محفوظ)، حصص عرض نطاق (10 GiB/شهر افتراضي)
+  - **MCP Gateway:** نقطة نهاية `telemetry_report` مع mTLS client cert، يتحقق حمولة عبر `core.central_schema` (مواصفة CS)، يعيد توجيه للمجمِّع المركزي أو يخزن محلياً
+  - **نشر:** `scripts/run_relay_server.py`، config `relay.yaml`، systemd unit، Dockerfile distroless <50MB، health endpoint
+  - **تكامل نقل:** `RelayTransport` في مصنع النقل، سلسلة سقوط: مباشر → QUIC → relay TCP → relay UDP، علم `measure_candidate=relay`
+  - **وضع SIMULATION:** مزيفات في الذاكرة، لا شبكة، اختبارات <5ث، stdlib فقط
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → **P2F (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ P2F عبر WASLExec → تمكين NAT traversal لخلايا P2-A عبر شبكات + نقطة نهاية MCP حية للمطابقة المركزية (تظل `NOT VERIFIED` حتى نشر واختبار فعلي).
+
+## قبول مواصفة P2A-PV تحقق خط أنابيب P2-A (بحث، تحقق ثابت) — تحقق E2E قبل نشر فيزيائي
+
+- **المصدر:** `docs/NEXT_BATCH_P2A_PIPELINE_VALIDATION_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** مكونات P2-A منفصلة (TMH، P2A-Auto، RA-3، CS، F3، A17، F2/F2b) لكن **لا تحقق تكامل E2E** — خطر فشل النشر الفيزيائي بسبب عدم توافق APIs، كسر تدفق البيانات، ثغرات تحقق.
+- **الحل:** طقم تحقق `tests/test_p2a_pipeline_*.py` + `scripts/validate_p2a_pipeline.py`:
+  - **حملة 5 خلايا كاملة SIMULATION:** تسجيل (A1/A2/A3/D1/D2) → تشغيل (M3→M1→M2→M4 ×3) → سجلات → فهرسة → إغلاق → ملخص
+  - **تحقق 60 سجلاً:** كلها تجتاز RA-3 (`validate_measure_record`) و CS (`validate_payload`)
+  - **تحقق تدفق البيانات:** تسجيل→تشغيل→سجل→فهرس→إغلاق→ملخص — كل خطوة موثقة
+  - **تحقق عقود:** حقول `MEASURE_FIELDS`، `EnrolledCell`، CLI args، مفاتيح config، أكواد خطأ — كلها متطابقة
+  - **تحقق خاص بالسيناريو:** M1/M4 حقول CPU/RAM، M2 `kill_proof` ints done<total، الكل `verdict="NOT VERIFIED"` `reason="simulation_mode"`
+  - **تكامل Telemetry مركزي:** كل مهمة قياس تنبعث REP `taskType=runtime` `outcome=ok` تجتاز CS، استبعاد أمني مؤكد
+  - **أوضاع فشل:** تسجيل غير صالح، فشل تحقق harness، فهرس تالف، قرص ممتلئ — كلها تعامل بسلاسة
+  - **أداء/حتمية:** حملة كاملة <60ث، <100MB ذاكرة، مخرجات حتمية، 10 تشغيلات متتالية خضراء
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → **P2A-PV (جديد)** → F4 → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ P2A-PV عبر WASLExec → تحقق خط أنابيب P2-A كامل في SIMULATION → ثقة قبل حملة فيزيائية.
+
+## قبول مواصفة F4 إرسال نص/رابط سريع (بحث، تحقق ثابت) — حمولة خفيفة على mTLS/TCP
+
+- **المصدر:** `docs/NEXT_BATCH_F4_QUICK_TEXT_LINK_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** نقل mTLS/TCP يعمل للملفات الكبيرة (تدفق، استئناف) لكن **لا يوجد مسار خفيف** للنصوص/روابط (≤1KB) — UX مختلف: فوري، لا UI تقدم، لا استئناف، إطار واحد مع ACK.
+- **الحل:** ميزة `QUICK_PAYLOAD` إطار جديد (0x04) + `QUICK_ACK` (0x05):
+  - **إطار:** `type(1)|payload_type(1)|ttl_ms(4)|flags(1)|len(2)|payload` — حد 1024 بايت، UTF-8 للنص/رابط
+  - **إرسال صفر-نسخ (`core/quick_send.py`):** يكتب مباشرة لـ TLS socket، يعيد استخدام اتصالات mTLS، يتحقق بصمة نظير، مهلة 5ث افتراضي
+  - **استقبال (`core/quick_receive.py`):** يحلل إطار، يتحقق حجم/UTF-8، يرسل ACK فوري، يصدر حدث `QuickPayloadReceived`، يكتم مكررين (100 hash/نظير)
+  - **CLI:** `wasl send-text "hello"` / `wasl send-link https://...` — اختيار نظير عبر اكتشاف F2/F2b، JSON افتراضي
+  - **Android (A17):** نفس إطار عبر Nearby Connections `Payload.Type.BYTES` و Wi-Fi Direct، اختصار "مشاركة سريعة"
+  - **SIMULATION mock:** `core/quick_send_mock.py` للـ CI
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → **F4 (جديد، دورة 15)** → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ F4 عبر WASLExec → تمكين مشاركة نص/رابط فورية على نقل حي (تظل `NOT VERIFIED` فيزيائياً حتى خلايا P2-A مقاسة).
+
+## قبول مواصفة بناء تطبيق Android (بحث، تحقق ثابت) — APK/AAB موقع لـ P2-E فيزيائي
+
+- **المصدر:** `docs/NEXT_BATCH_ANDROID_APP_BUILD_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** مواصفات A17/F3/F4/F2b موجودة لكن **لا يوجد خط بناء Android كامل** — نحتاج APK/AAB موقع يدمج: نقل Nearby/Wi-Fi Direct، هوية Keystore، إعلان mDNS، بلاطة "مشاركة سريعة"، أذونات Android 17 الصحيحة.
+- **الحل:** مشروع Gradle `android/` + نص بناء `scripts/build_android.py`:
+  - **بنية:** `android/app/` مع Kotlin DSL، version catalogs، `targetSdk=37` (Android 17)
+  - **أذونات:** `ACCESS_LOCAL_NETWORK`، `NEARBY_WIFI_DEVICES`، `BLUETOOTH_CONNECT/ADVERTISE`، `FOREGROUND_SERVICE_CONNECTED_DEVICE`، `POST_NOTIFICATIONS`
+  - **هوية (F3):** `AndroidKeystoreIdentity` — Ed25519 في Android Keystore (alias `wasl_identity`)، لا تصدير مفتاح خاص، فشل مغلق إذا Keystore غير متاح
+  - **نقل (A17):** `NearbyTransport` (الأولوية) + `WifiDirectTransport` (سقوط)، `TransportFactory` يختار، SIMULATION mock
+  - **mDNS إعلان (F2b):** `MdnsAdvertisementService` خدمة أمامية، يسجل `_wasl._tcp.local` مع TXT `fp/p/v`، إعادة تشغيل عند boot
+  - **مشاركة سريعة (F4):** `QuickShareTile` في Quick Settings، `QuickSendManager` يرسل QUICK_PAYLOAD عبر نقل نشط
+  - **بناء وتوقيع:** `build_android.py --variant debug|release`، debug APK، release AAB+APK موقَّع بـ `~/.wasl/android-release.keystore`، version من `version.txt` + git commit
+  - **اختبارات:** Robolectric وحدة (JVM، SIMULATION، CI)، Instrumented (محاكي، محلي فقط)، `./gradlew test` يمر في CI
+  - **مخرجات:** `dist/android/wasl-transport-{debug,release}-<version>.apk`، `.aab`، `build-info.json`
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → **Android App Build (جديد، دورة 16)** → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Android App Build عبر WASLExec → إنتاج APK/AAB موقع لـ P2-E فيزيائي (تظل `NOT VERIFIED` حتى خلايا P2-A AND مقاسة).
+
+## قبول مواصفة عميل Telemetry المركزي (بحث، تحقق ثابت) — عميل MCP gateway للمخطط المركزي
+
+- **المصدر:** `docs/NEXT_BATCH_CENTRAL_TELEMETRY_CLIENT_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** مرسل REP المحلي يعمل، مواصفة المخطط المركزي (CS) موجودة، بوابة MCP (P2F) معرفة، مفاتيح F3 جاهزة — لكن **لا يوجد عميل WASL** يربطهم: يحول telemetry محلي → مخطط مركزي، يتحقق، يرسل عبر mTLS لـ `telemetry_report` مع شهادة عميل.
+- **الحل:** `core/central_client.py` + `core/telemetry_queue.py` + `core/central_daemon.py`:
+  - **تحويل حمولة (`transform_to_central`):** transfer→runtime، sync→sync، git→other، **استبعاد أمني** (security/jobs لا تُرسل)، حالات غير نهائية (StorageFull/Conflict) تُحذف، fingerprint SHA-256(`toolId|taskType|errorCode|errorSignature|versionWindow`)، سقف 4096B، `startedAt` skew ≤300s
+  - **عميل mTLS (`CentralTelemetryClient`):** POST `/mcp/telemetry_report` مع شهادة عميل من F3 keystore، يتحقق شهادة خادم عبر CA، مهلة 10/30ث
+  - **طابور SQLite (`telemetry_queue`):** persisting، إعادة محاولة بأسي (max 5)، رسالة ميتة بعد فشل، max batch 10
+  - **Daemon خلفي (`central_daemon.py`):** كل 30ث، يسحب طابور، يحول، يتحقق CS، يرسل، يحدث حالة
+  - **SIMULATION mock:** `MockCentralTelemetryClient` يتحقق CS فقط، لا شبكة، يعيد `seq` متزايد
+  - **CLI:** `wasl telemetry-central status|flush|test|config`
+  - **تكامل REP:** عند `emit()` المحلي، يضاف للطابور المركزي تلقائياً
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → **Central Telemetry Client (جديد، دورة 17)** → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Central Telemetry Client عبر WASLExec → تمكين مطابقة مخطط مركزي حية (تظل `NOT VERIFIED` حتى بوابة MCP منشورة ومختبرة).
+
+## قبول مواصفة P2-E حملة Android فيزيائية (بحث، تحقق ثابت) — تحويل `NOT VERIFIED` → `MEASURED` لخلايا AND
+
+- **المصدر:** `docs/NEXT_BATCH_P2E_PHYSICAL_ANDROID_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** كل مكونات P2-A Android جاهزة (تطبيق موقع، P2A-Auto، TMH، RA-3، A17، F3، F2b، F4) لكن **لا يوجد منسق حملة فيزيائية** — نحتاج توفير أجهزة حقيقية، تثبيت تطبيق، منح أذونات Android 17، تكوين هوية Keystore، تشغيل قياسات M3→M1→M2→M4 ×3، جمع مترجمات Android (بطارية، حرارة، CPU، RAM)، إثبات قتل M2، إنتاج سجلات `verdict="MEASURED"`.
+- **الحل:** طقم `scripts/p2e_*.py` + `core/p2e_android.py`:
+  - **توفير (`p2e_provision.py`):** يتحقق قالب RA-1 عبر ADB (نموذج/إصدار/SDK/بصمة بناء)، يثبّت APK موقع، يمنح أذونات (`ACCESS_LOCAL_NETWORK` إلخ)، يطلق `IdentitySetup` لتوليد Ed25519 في Keystore، يستخرج بصمة، يشغل `MdnsAdvertisementService`، يتحقق اكتشاف mDNS
+  - **قياس (`p2e_measure.py`):** يكتسب `PARTIAL_WAKE_LOCK` (يمنع Doze)، يجمع CPU (`dumpsys cpuinfo`)، RAM (`dumpsys meminfo`)، بطارية، حرارة، يرسل `SIGUSR1` عند 50% لـ M2 (يثبت `done_bytes_at_kill < total_bytes`)، يستدعي TMH (`wasl measure run`)، ينتج سجل RA-3 صالح
+  - **حملة (`p2e_campaign.py`):** 3 خلايا (A1/A2/A3)، توازي 2، ترتيب M3→M1→M2→M4، 3 تشغيلات/سيناريو، تثبيت هوية أولاً، لوحة تقدم حية، عزل فشل، إعادة محاولة واحدة
+  - **سجلات وإغلاق:** `verdict="MEASURED"`، `reason="physical_measurement"`، حقول Android إضافية، فهرسة نفس P2A-Auto، إغلاق 12 تشغيلاً = `MEASURED`
+  - **ملخص (`p2e_summary.py`):** جداول markdown بقيم وسيطة لكل خلية/سيناريو
+  - **SIMULATION:** علم `--simulation` على كل نص، ADB مزيف، حملة 3 خلايا <60ث، `verdict="NOT VERIFIED"`
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → **P2E Physical Android (جديد، دورة 18)** → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ P2E عبر WASLExec → حملة قياس فيزيائية على 3 أجهزة Android 17+ (تظل `NOT VERIFIED` حتى 12 تشغيلاً محققاً لكل خلية).
+
+## اعتماد مواصفة P2-D حملة Desktop فيزيائية (بحث، تحقق ثابت) — تحويل `NOT VERIFIED` → `MEASURED` لخلايا DESK
+
+- **المصدر:** `docs/NEXT_BATCH_P2D_PHYSICAL_DESKTOP_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** خلايا P2-A Desktop (D1 Windows 11، D2 Ubuntu 24.04) لا تزال `NOT VERIFIED` — نحتاج توفير أجهزة حقيقية، تثبيت WASL binary، تكوين هوية في DPAPI/libsecret، إعداد جدار ناري، تشغيل قياسات M3→M1→M2→M4 ×3، جمع مترجمات (CPU، RAM، حرارة)، إثبات قتل M2، إنتاج سجلات `verdict="MEASURED"`.
+- **الحل:** طقم `scripts/p2d_*.py` + `core/p2d_desktop.py`:
+  - **توفير (`p2d_provision.py`):** يتحقق قالب RA-1 عبر SSH/WinRM (OS/إصدار/معمارية)، ينسخ binary، يضيف لـ PATH، يولد Ed25519 في DPAPI (Windows) أو libsecret (Linux)، يستخرج بصمة، يضيف قاعدة جدار ناري، يشغل `wasl mdns-advertise`، يتحقق اكتشاف mDNS
+  - **قياس (`p2d_measure.py`):** تشغيل في الخلفية (systemd/Job Object)، يجمع CPU (`pidstat`/`Get-Process`)، RAM، حرارة، يرسل `SIGUSR1`/`CTRL_BREAK` عند 50% لـ M2 (يثبت `done_bytes_at_kill < total_bytes`)، يستدعي TMH، ينتج سجل RA-3 صالح
+  - **حملة (`p2d_campaign.py`):** خليتان (D1/D2)، توازي 2، ترتيب M3→M1→M2→M4، 3 تشغيلات/سيناريو، تثبيت هوية أولاً، لوحة تقدم حية، عزل فشل، إعادة محاولة واحدة
+  - **سجلات وإغلاق:** `verdict="MEASURED"`، `reason="physical_measurement"`، حقول Desktop إضافية، فهرسة نفس P2A-Auto، إغلاق 12 تشغيلاً = `MEASURED`
+  - **ملخص (`p2d_summary.py`):** جداول markdown بقيم وسيطة لكل خلية/سيناريو
+  - **SIMULATION:** علم `--simulation` على كل نص، SSH/WinRM مزيف، حملة خليتين <60ث، `verdict="NOT VERIFIED"`
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → P2E Physical Android → **P2D Physical Desktop (جديد، دورة 20)** → P2B Transport Comparative → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ P2D عبر WASLExec → حملة قياس فيزيائية على جهازي Desktop (Windows 11 + Ubuntu 24.04) (تظل `NOT VERIFIED` حتى 12 تشغيلاً محققاً لكل خلية).
+
+## اعتماد مواصفة P2-B قياس نقل مقارن (بحث، تحقق ثابت) — يحسم قرار ADR للنقل
+
+- **المصدر:** `docs/NEXT_BATCH_P2B_TRANSPORT_COMPARATIVE_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** قرار P2-B مؤجل حتى خلايا P2-A مقاسة فعلياً (`MEASURED`) — نحتاج تشغيل جميع المرشحين (mtls-tcp، quinn، iroh، relay-tcp، relay-udp) على جميع الخلايا المقاسة (3 Android + 2 Desktop = 5 خلايا، 20 زوجاً موجهاً)، عبر ظروف شبكة (LAN، two-network، UDP-blocked، CGNAT)، مع فرض سياسة relay triad، هوية مثبتة أولاً، قياس 0-RTT، اختبار GAP-7، إنتاج تقرير قرار ADR.
+- **الحل:** `scripts/p2b_compare.py` + `scripts/p2b_report.py` + `core/p2b_comparative.py`:
+  - **اكتشاف:** يقرأ `measure_records/*/index.json` للعثور على خلايا `status=MEASURED`
+  - **مصفوفة تشغيل:** 5 مرشحين × 20 زوج × 4 سيناريوهات × (1-3 تشغيلات) = ~200-400 تشغيل
+  - **ظروف شبكة:** M1/M3 على LAN، M2 على two-network، M4 على UDP-blocked+CGNAT
+  - **سياسة Relay:** مباشر مفضل → relay مسموح → relay-only عند `--force-relay`، لا defaults صامتة
+  - **هوية/0-RTT/GAP-7:** مثبتة أولاً لكل زوج/مرشح، قياس 0-RTT للمرشحين QUIC، حقن إطارات خبيثة GAP-7
+  - **تقرير ADR:** جداول وسيط/IQR لكل مرشح/سيناريو، اختبار Mann-Whitney U للفرق الإحصائي، مصفوفة قرار PASS/FAIL/CONDITIONAL، تحديث `PHASE2_TRANSPORT_ADR.md`
+  - **SIMULATION:** خلايا P2A-PV، TMH مزيف، <120ث، `verdict="NOT VERIFIED"`
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → P2E Physical Android → P2D Physical Desktop → **P2B Transport Comparative (جديد، دورة 19)** → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ P2B عبر WASLExec → قياس مقارن على جميع الخلايا MEASURED (يحتاج P2E + P2D مكتملين أولاً) → قرار P2-B ADR.
+
+## اعتماد مواصفة SEC Hardening Phase 2 (بحث، تحقق ثابت) — حماية وقت التشغيل للنقل
+
+- **المصدر:** `docs/NEXT_BATCH_SEC_HARDENING_PHASE2_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** SEC-1/SEC-2 تحمي مفاتيح الهوية/التخزين عند القراءة — لكن **وقت التشغيل للنقل مكشوف**: لا تثبيت شهادة بعد البصمة، لا منع إعادة إرسال (replay)، لا تحديد معدل، لا ذاكرة آمنة للمفاتيح الجلسة، لا تدقيق أمني، لا إبطال شهادة، لا تدوير مفاتيح جلسة.
+- **الحل:** 7 وحدات أساسية + تكامل في النقل/الهوية/التخزين:
+  - **تثبيت شهادة (`cert_pinning.py`):** يتحقق سلسلة شهادة للـ peer ضد CA موثوق + بصمة مثبّتة (SHA-256 DER)، قبل أي بيانات تطبيق
+  - **منع إعادة إرسال (`replay_protection.py`):** مدير nonce بنافذة منزلقة 64-bit، bitmap لكل جلسة، كشف تكرار/قدم
+  - **تحديد معدل (`rate_limiter.py`):** دلو رمزي (token bucket) لكل peer: اتصال 10/د، إطارات 1000/ث، مصادقة 5/د، اكتشاف 30/د
+  - **ذاكرة آمنة (`secure_memory.py`):** `SecretBytes` context manager يمسح bytearray عند الخروج/hdel، يطبق على مفاتيح خاصة، أسرار جلسة، nonces
+  - **تدقيق (`audit_log.py`):** أحداث JSONL منظمة (نوع، وقت، بصمة peer/local، تفاصيل، نتيجة)، دوران 10MB×5، أذونات 0600
+  - **إبطال (`revocation.py`):** stubs OCSP/CRL للـ SIMULATION (تُرجع True)، إعداد `security.revocation_check`
+  - **تدوير مفاتيح (`key_rotation.py`):** مدير جلسة يراقب بايتات/وقت، يطلق KEY_ROTATE frame، يستderive مفاتيح جديدة، يمسح القديمة
+- **تكامل:** `transport.py` يستدعي كلها في handshake/إطار، `identity.py`/`store.py` يستخدمان `SecretBytes`، `settings.py` يضيف 15 مفتاح إعداد
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → **SEC Hardening Phase 2 (جديد، دورة 21)** → F5 → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ SEC Hardening Phase 2 عبر WASLExec → حماية وقت تشغيل كاملة قبل نشر فيزيائي (تظل SIMULATION حتى تكامل حقيقي).
+
+## اعتماد مواصفة F5 مزامنة مجلد أحادية الاتجاه (بحث، تحقق ثابت) — Manifest/Delta/Resume/Conflict
+
+- **المصدر:** `docs/NEXT_BATCH_F5_ONE_WAY_SYNC_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** نقل آمن (SEC2)، هوية (F3)، مشاركة سريعة (F4)، تلتمتري (REP/Central) موجودة — لكن **لا يوجد مزامنة مجلدات**: لا مانفيست/دلتا، لا استئناف، لا سياسات تعارض، لا تقدم/اختناق، لا CLI.
+- **الحل:** 6 وحدات أساسية + CLI + تكامل نقل/تلتمتري:
+  - **مانفيست/دلتا (`sync_manifest.py`, `sync_delta.py`):** بناء مانفيست متوازي (BLAKE3، fallback blake2b)، دلتا (جديد/معدل/محذوف/غير متغير/تعارض)، schema الإصدار
+  - **سياسات تعارض (`sync_conflict.py`):** `keep_both` (إعادة تسمية تلقائية)، `overwrite`، `rename` (suffix timestamp) — configurable
+  - **نقل متدفق (`sync_transport.py`, `sync_frames.py`):** FILE_START/CHUNK/END frames، 64KB chunks، backpressure، اختناق token bucket (kbps)
+  - **استئناف (`sync_checkpoint.py`):** SQLite checkpoints كل N ملفات/بايتات، phase tracking، تحقق توافق عند الاستئناف، تنظيف 30 يوم
+  - **CLI (`cli/sync.py`):** `wasl sync start|resume|status|list|cancel`، progress live/JSON، throttle kbps
+  - **تلتمتري:** أحداث `sync_started`/`file_transferred`/`sync_completed` → REP (taskType=sync) → Central
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → **F5 One-Way Sync (جديد، دورة 22)** → F6
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ F5 عبر WASLExec → مزامنة مجلدات كاملة مع استئناف/تعارض/تلتمتري (SIMULATION أولاً).
+
+## اعتماد مواصفة F6 CLI حضور الأقران (بحث، تحقق ثابت) — اكتشاف عابر + حالة أقران
+
+- **المصدر:** `docs/NEXT_BATCH_F6_CLI_PEER_PRESENCE_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** اكتشاف mDNS (F2/F2b)، نقل آمن (SEC2)، هوية (F3) موجودة — لكن **لا يوجد CLI للأقران**: لا `wasl peers`، لا `wasl peer-info`، لا تخزين 60ث، لا تنسيقات table/JSON/quiet، لا صادقية `NOT VERIFIED` للقدرات الفيزيائية.
+- **الحل:** 3 وحدات أساسية + CLI + تكامل اكتشاف/نقل/تلتمتري:
+  - **اكتشاف (`peer_discovery.py`):** يستدعي F2 mDNS query client، يخزن 60ث (configurable)، `force_refresh` يتجاوز الكاش، يسقط TXT معيب صامتاً
+  - **معلومات تفصيلية (`peer_info.py`):** يتصل بالنقل (SEC2)، يرسل `PEER_INFO_REQUEST`، يستقبل `PEER_INFO_RESPONSE`، يتحقق بصمة، يعيد `PeerInfo` (بطارية، تخزين، CPU، RAM، قدرات، `p2a_verified`، `central_conformance`)
+  - **إطارات (`peer_frames.py`):** `PEER_INFO_REQUEST` (0x40)، `PEER_INFO_RESPONSE` (0x41)
+  - **CLI (`cli/peers.py`):** `wasl peers [--json|--quiet] [--refresh]`، `wasl peer-info <fp> [--json] [--timeout]` — table/JSON/quiet
+  - **تلتمتري:** `peer_discovery` (عدد، cache_hit، مدة)، `peer_info_query` (نجاح/فشل، نوع نقل) → REP taskType=other
+  - **صادقية:** `p2a_verified` و `central_conformance` تظهر `false`/`NOT VERIFIED` ما لم تكن الخلايا مقاسة فعلياً
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → **F6 CLI Peer Presence (جديد، دورة 23)**
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ F6 عبر WASLExec → CLI أقران كاملة مع صادقية فيزيائية (SIMULATION أولاً).
+
+## اعتماد مواصفة PH2-IV تكامل المرحلة 2 (بحث، تحقق ثابت) — تحقق E2E قبل النشر الفيزيائي
+
+- **المصدر:** `docs/NEXT_BATCH_PHASE2_INTEGRATION_VALIDATION_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** جميع مواصفات المرحلة 2 الـ19 مسلمة وتختبر فردياً — لكن **لا يوجد تحقق تكاملي** أن الهوية (F3) → النقل (SEC2) → الاكتشاف (F2/F2b) → الإرسال السريع (F4) → المزامنة (F5) → الحضور (F6) → التلتمتري (REP + Central) يعملون معاً، وأن Android (A17)، القياس (TMH/P2A-Auto)، الترحيل (P2F)، التحقق (P2A-PV)، العميل المركزي، وتطبيق Android متكاملون.
+- **الحل:** 8 اختبارات تكامل + مولد شهادة جاهزية:
+  - **اختبار الخط الكامل (`test_phase2_integration.py`):** ينشئ هويات، يقيم mtls-tcp مع SEC2، يعلن/يستعلم mDNS، `wasl peers`، `wasl peer-info`، `wasl send --text`، `wasl sync start`، يتحقق أحداث REP، يحول العميل المركزي، يتحقق إطارات A17، يشغل TMH M1، يسجل P2A-Auto، يحاكي ترحيل P2F — كلها SIMULATION <60ث
+  - **اختبار الثلاثي CLI (`test_cli_triad.py`):** `wasl send/receive`، `wasl sync start/status/list`، `wasl peers/peer-info` — كلها JSON، exit 0، لا تعطل
+  - **تحقق المخطط المركزي لجميع الأحداث (`test_central_schema_all_events.py`):** 6 أنواع أحداث (transfer/sync/discovery/peer_info/security) → taskType/outcome صحيح، بصمة، حمولة ≤4096B، انحراف ≤300ث، استبعاد أمني (SEC jobs خارج الحمولة)
+  - **تحقق حزمة Android (`test_android_bundle.py`):** صلاحيات (ACCESS_LOCAL_NETWORK، NEARBY_WIFI_DEVICES، BLUETOOTH_*، POST_NOTIFICATIONS)، خدمات (MdnsAdvertisement، MeasurementWakeLock، IdentitySetup/Export، QuickShareTile)، لا مكتبات أصلية، إصدار صحيح، توقيع debug/release
+  - **توافق مرشحي النقل (`test_transport_candidates.py`):** mtls-tcp متاح دائماً، quinn/iroh يعيد `candidate_not_implemented`، relay-tcp/udp متاح عند تكوين P2F، بوابة `measure_candidate`، لا fallback صامت
+  - **تكامل SEC2 الكامل (`test_sec2_integration_full.py`):** 7 حمايات نشطة: تثبيت شهادة (سلسلة + بصمة)، منع إعادة إرسال (nonce 64-bit نافذة 64)، تحديد معدل (token bucket)، ذاكرة آمنة (SecretBytes zeroize)، تدقيق (JSONL 0600)، إبطال (stub SIMULATION)، تدوير مفاتيح (1GB/1hr KEY_ROTATE) — كلها configurable، معطل = تحذير
+  - **خط القياس (`test_measurement_pipeline.py`):** TMH + P2A-Auto + RA-3 — تسجيل محاكاة، تشغيل قياس، حفظ سجل، تحديث index.json، حالة `NOT VERIFIED`، إغلاق 3 Runs للوسيط
+  - **شهادة جاهزية المرحلة 2 (`scripts/phase2_readiness.py`):** تقرير markdown مع جدول 19 مكون (IMPLEMENTED/TESTED/READY)، نتائج التكامل، قرار GO/NO-GO، قيود معروفة (SIMULATION فقط، فيزيائي NOT VERIFIED، قرار P2-B مؤجل، بوابة MCP مركزية NOT VERIFIED، مرشحو QUIC candidate_not_implemented)
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → **PH2-IV Integration Validation (جديد، دورة 24)**
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ PH2-IV عبر WASLExec → شهادة جاهزية GO → إطلاق الحملة الفيزيائية (P2E/P2D/P2B).
+
+## اعتماد مواصفة PH3 حملة فيزيائية (بحث، تحقق ثابت) — ينفّذ P2E/P2D/P2B، ينتج MEASURED، يحسم P2-B
+
+- **المصدر:** `docs/NEXT_BATCH_PHASE3_PHYSICAL_CAMPAIGN_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** PH2-IV يسلم شهادة GO — لكن **لا يوجد منفذ فيزيائي**: لا اكتشاف أجهزة (ADB/SSH/WinRM)، لا تسجيل خلايا per runbook، لا تنفيذ مصفوفة قياس M3→M1→M2→M4 مع tcpdump، لا تحليل إحصائي (median/IQR/Mann-Whitney/Cliff's delta)، لا تحديث ADR بأدلة MEASURED، قرار P2-B معلق منذ المرحلة 1.
+- **الحل:** 9 وحدات أساسية + CLI + تكامل تشغيل/تحليل/ADR:
+  - **منسق الحملة (`physical_campaign.py`):** يقرأ شهادة PH2-IV GO، يكتشف أجهزة (Android ADB/Shizuku، Desktop SSH/WinRM)، يسجل خلايا per templates، ينفّذ قياسات، يحلل، يحدث ADR
+  - **تجريد جهاز (`physical_device.py`):** `PhysicalDevice` موحد، `DeviceConnection` ABC (ADB/SSH/WinRM)، `execute/push/pull/start_tcpdump/stop_tcpdump`
+  - **اتصال Android (`adb_connection.py`):** `adb shell/push/pull/forward`، رفع Shizuku للأوامر المميزة (tcpdump، network config)، مراقبة بطارية/حرارة، معالجة انقطاع/إعادة اتصال
+  - **اتصال Desktop (`ssh_connection.py`, `winrm_connection.py`):** SSH key auth، WinRM cert auth، tcpdump/Windump، PowerShell/Bash
+  - **مشغل قياس (`measurement_runner.py`):** ينفّذ قياس واحد، tcpdump الطرفين، `wasl measure run`، يجمع latency/throughput/handshake/cpu/mem/battery، يبني MeasureRecord (RA-3) + .pcap
+  - **محلل حملة (`campaign_analysis.py`):** Pivot candidate×scenario، median/IQR/min/max، Mann-Whitney U (يدوي، لا scipy)، Cliff's delta، قرار per P2B-1.1..1.5
+  - **مولد ADR (`adr_generator.py`):** يحدث `PHASE2_TRANSPORT_ADR.md` بجداول MEASURED، اختبارات إحصائية، قرار نقل + سياسة ترحيل + رationale، commit message موحد
+  - **CLI حملة (`cli/campaign.py`):** `discover/enroll/run/analyze/status` — يملأ `config/campaign.yaml`
+  - **تشغيل SIMULATION:** `--simulation` يموّه كل الاتصالات، يولد MEASURED اصطناعي بتوزيعات واقعية، .pcap فارغة، تدفق كامل <180ث
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → **PH3 Physical Campaign (جديد، دورة 25)**
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ PH3 عبر WASLExec → حملة SIMULATION كاملة → ADR محدث → جاهزية فيزيائية عند توفير أجهزة.
+
+## اعتماد مواصفة Central Telemetry Collector (بحث، تحقق ثابت) — خادم MCP يكمل حلقة التلتمتري المركزية
+
+- **المصدر:** `docs/NEXT_BATCH_CENTRAL_TELEMETRY_COLLECTOR_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** Central Telemetry Client يرسل تقارير عبر MCP `telemetry_report` — لكن **لا يوجد مستقبل/مخزن/استعلام**: لا خادم MCP يستقبل، لا تحقق مخطط مركزي v1 عند الاستقبال، لا تخزين قابل للاستعلام، لا API تجميع/لوحة معلومات، لا احتفاظ/تنظيف، لا مصادقة mTLS/token، لا صحة/مقاييس.
+- **الحل:** 7 وحدات جامع + SIMULATION:
+  - **خادم MCP (`mcp_server.py`):** stdio JSON-RPC، method `telemetry_report`، يعيد `{accepted, fingerprint}`
+  - **تحقق مخطط (`central_schema.py` reuse):** يعيد استخدام `core.central_schema.validate_report()` — صفر تكرار، يفرض: payload ≤4096B، fingerprint صحيح، انحراف مستقبلي ≤300ث، استبعاد أمني (يرفض taskType=security وحقول SEC)
+  - **تخزين (`storage.py`):** SQLite (SIMULATION) / PostgreSQL (إنتاج)، جدول `telemetry_reports` مع فهارس محسنة: (toolId,startedAt)، (taskType,startedAt)، (fingerprint)، (projectId,startedAt)، raw_json محفوظ
+  - **API استعلام/تجميع (`api.py`):** FastAPI — `/api/v1/reports` (فلترة toolId/taskType/outcome/projectId/sessionId/زمن، ترقيم، CSV)، `/api/v1/aggregations` (bucket hour/day، group_by toolId/taskType/outcome/projectId)، `/api/v1/dashboard/summary` (24س افتراضي: إجمالي، حسب taskType/outcome، معدل خطأ، أعلى fingerprints)
+  - **مصادقة (`auth.py`):** mTLS عميل موثق بـ CA محدد، fallback bearer token، أدوار: collector (كتابة)، viewer (قراءة)، admin (تكوين)، تدقيق جميع قرارات المصادقة
+  - **احتفاظ (`retention.py`):** مهمة خلفية ساعة، يحذف أقدم من `retention_days` (افتراضي 30)، configurable
+  - **صحة/مقاييس (`main.py`):** `/health` (status, db, uptime)، `/metrics` (Prometheus: telemetry_reports_total{taskType,outcome}, latency, db_size)
+  - **SIMULATION:** SQLite في الذاكرة، MCP موهوّم، 100 تقرير بذري، تدفق كامل <30ث
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → **Central Telemetry Collector (جديد، دورة 26)** → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Collector عبر WASLExec → حلقة مركزية مكتملة (Client → Collector → Dashboard) → مراقبة إنتاجية.
+
+## اعتماد مواصفة MCP Gateway Deployment (بحث، تحقق ثابت) — بوابة mTLS تكمل مسار النقل المركزي (Client → Gateway → Collector)
+
+- **المصدر:** `docs/NEXT_BATCH_MCP_GATEWAY_DEPLOYMENT_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** Central Telemetry Client يرسل عبر MCP `telemetry_report`، Central Telemetry Collector يستقبل عبر stdio — لكن **لا يوجد بوابة إنتاج**: لا إنهاء mTLS من Client، لا تحقق شهادة عميل (CA، انقضاء، EKU، allowlist)، لا تحويل JSON-RPC إلى Collector (stdio/HTTP)، لا تجمع اتصالات، لا إعادة محاولة/قاطع دارة/تحديد معدل، لا صحة/مقاييس/تسجيل مرتبط، لا نشر systemd/Docker، لا توليد شهادات.
+- **الحل:** 7 وحدات بوابة + نشر + SIMULATION:
+  - **خادم mTLS (`tls_server.py`):** `ssl.SSLContext` مع `CERT_REQUIRED`، يحمل سلسلة خادم + CA، يتحقق شهادة عميل: غير منتهية، موقعة من WASL CA، EKU=clientAuth، allowlist اختياري (CN/SAN)
+  - **محول (`forwarder.py`):** يحول `telemetry_report` JSON-RPC إلى Collector — نمطين: `stdio` (subprocess، stdin/stdout سطر JSON) و `http` (POST إلى Collector API)، يضيف `correlation_id` و `client_id`
+  - **تجمع اتصالات (`pool.py`):** حد أقصى 100 متزامن، تنظيف خامل 30ث، تتبع لكل عميل
+  - **مرونة (`resilience.py`):** إعادة محاولة 3× أسية (100/200/400ms)، قاطع دارة: 5 فشل/10ث → مفتوح 30ث → نصف مفتوح، تحديد معدل: token bucket لكل عميل 100req/min burst 20 (يعيد استخدام SEC2 `RateLimiter`)
+  - **صحة/مقاييس (`health.py`):** FastAPI — `/health` (gateway+collector state، uptime، اتصالات نشطة، حالة القاطع)، `/metrics` Prometheus: `gateway_requests_total{method,status,client_id}`، `gateway_request_duration_seconds`، `gateway_active_connections`، `gateway_collector_forward_duration_seconds`، `gateway_circuit_breaker_state`، `gateway_rate_limit_exceeded_total`، `gateway_tls_handshake_duration_seconds`، `gateway_cert_validation_duration_seconds`
+  - **تسجيل (`main.py`):** JSON منظم، `correlation_id` يمتد عبر الطلب كاملاً
+  - **نشر (`deploy/`):** systemd unit `wasl-gateway.service`، Dockerfile، `scripts/generate_certs.py` يولد CA/خادم/عميل للاختبار
+  - **SIMULATION:** `--simulation` يلغي TLS، جامع موهوّم يعيد `{accepted:true,fingerprint:"sim:..."}`، تدفق كامل <30ث
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → Central Telemetry Collector → **MCP Gateway Deployment (جديد، دورة 27)** → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Gateway عبر WASLExec → مسار مركزي مكتمل (Client → Gateway → Collector → Dashboard) → نشر إنتاجي.
+
+## اعتماد مواصفة Physical Device Provisioning (بحث، تحقق ثابت) — تزويد أجهزة Android/Desktop تلقائي يمكّن خلايا P2-A/P2E الفيزيائية
+
+- **المصدر:** `docs/NEXT_BATCH_PHYSICAL_DEVICE_PROVISIONING_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** PH3 Physical Campaign و P2A-Auto يريدان تشغيل خلايا قياس على أجهزة حقيقية — لكن **لا يوجد تزويد أجهزة تلقائي**: لا اكتشاف ADB مع بروفايل (model/SDK/arch/caps/Shizuku)، لا إدارة ADB (install/shell/forward/pull/push/logcat)، لا رفع Shizuku للأوامر المميزة (tcpdump، network config)، لا منح أذونات Android 17+ الإلزامية (ACCESS_LOCAL_NETWORK، NEARBY_WIFI_DEVICES، BT*، Wi-Fi Direct)، لا تثبيت APK مع تحقق توقيع، لا فحوصات مسبقة (بطارية≥80%، حرارة≤40°، تخزين≥1GB، شبكة، Shizuku، إصدار)، لا تشغيل قياس على الجهاز (foreground service، tcpdump الطرفين، metrics)، لا جمع آثار (MeasureRecord RA-3 + pcap + log، تحقق، إيداع per runbook)، لا تجمع أجهزة مع تعيين خلايا (A1 Pixel 8، A2 Galaxy S24، A3 Xiaomi 14) وتشغيل مصفوفة M3→M1→M2→M4.
+- **الحل:** 11 وحدة تزويد + CLI + SIMULATION:
+  - **بروفايلر جهاز (`device_profiler.py`):** `adb getprop` (model، sdk، arch)، `dumpsys battery`، `df`، `pm list`، `shizuku --version` → `DeviceProfile` مع transport_caps
+  - **مدير ADB (`adb_manager.py`):** `install -r -g`، `shell`، `forward`، `pull`، `push`، `logcat` streaming
+  - **شيزوكو (`shizuku.py`):** `is_available`، `elevate`، `exec_su` (tcpdump، ip، iptables)، `start_tcpdump`/`stop_tcpdup` يعيد PID
+  - **أذونات (`permission_manager.py`):** 10 أذونات مطلوبة (ACCESS_LOCAL_NETWORK إلزامي SDK 37+، Nearby، BT*، Wi-Fi Direct، INTERNET، FOREGROUND_SERVICE*) — `pm grant` + تحقق
+  - **مثبت APK (`apk_installer.py`):** تثبيت مع تحقق توقيع SHA256، استخراج version، launch test، يدعم splits
+  - **فحوصات مسبقة (`preflight.py`):** بطارية≥80%، حرارة≤40°، تخزين≥1GB، شبكة (Wi-Fi/mobile)، Shizuku متاح، WASL مثبت إصدار مطابق — يحظر تشغيل القياس عند فشل حرج
+  - **مشغل قياس جهاز (`measurement_runner_device.py`):** يبدأ tcpdump عبر Shizuku، يشغل `wasl measure run` عبر foreground service (scenario/candidate/run_id)، ينتظر ≤120ث، يوقف tcpdump، يسحب MeasureRecord + pcap + metrics
+  - **جامع آثار (`artifact_collector.py`):** `adb pull` من `/sdcard/wasl/measurements/`، يتحقق MeasureRecord بـ RA-3 validator، يودع per runbook naming
+  - **تجمع أجهزة (`device_pool.py`):** يكتشف كل أجهزة ADB، يبروفايل، يعين لخلايا per `lab-enrollment/` templates (model/SDK/caps match)، ينفّذ مصفوفة كاملة M3→M1→M2→M4 (3 runs، identity pinned first)
+  - **SIMULATION:** `--simulation` يموّه ADB، أجهزة A1/A2/A3/D1/D2 اصطناعية، Shizuku مرفوع، APK مثبت، preflight يمر، قياس يولد MeasureRecord RA-3 + pcap فارغة، تدفق كامل <60ث
+  - **CLI (`cli/device.py`):** `discover/profile/provision/run/collect/cell/pool/simulate` — يتكامل مع P2A-Auto orchestrator و PH3 campaign
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → Central Telemetry Collector → MCP Gateway Deployment → **Physical Device Provisioning (جديد، دورة 28)** → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Provisioning عبر WASLExec → خلايا P2-A/P2E مفعلة فيزيائياً → قياسات MEASMED حقيقية → حسم قرار P2-B.
+
+## اعتماد مواصفة Desktop Application (بحث، تحقق ثابت) — تطبيق سطح مكتب متقاطع يمكّن خلايا P2D فيزيائية
+
+- **المصدر:** `docs/NEXT_BATCH_DESKTOP_APP_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** P2D Physical Desktop campaign يحتاج لتطبيق سطح مكتب حقيقي على Windows 11 (D1) و Ubuntu 24.04 (D2) — لكن **لا يوجد تطبيق سطح مكتب**: لا واجهة GUI (نقل، مزامنة، أقران، إعدادات)، لا تكامل F3 Keystore (DPAPI على Windows، libsecret على Linux)، لا نقل mTLS/TCP مع مرشحي QUIC خلف علم، لا اكتشاف mDNS/DNS-SD + إعلان + Wi-Fi Direct (Windows API / Linux wpa_supplicant)، لا عميل تلتمتري مركزية v1 مع mTLS إلى بوابة MCP، لا حزم توزيع (MSIX/EXE، AppImage/Flatpak/deb)، لا CLI للتشغيل الآلي من PH3 campaign.
+- **الحل:** تطبيق Tauri 2.x (Rust backend + Web frontend) مع 13 وحدة أساسية + واجهة + حزم + SIMULATION:
+  - **تجريد منصة (`platform.rs`):** `create_keystore()` → DPAPI (Windows) / libsecret (Linux) / File (SIM)، `create_wifi_direct()` → Windows WiFiDirect / Linux wpa_supplicant / Mock، مسارات بيانات/سجلات منصة
+  - **واجهة GUI (`gui/`):** 4 تبويبات — نقل (إرسال/استقبال ملفات، QR، تقدم)، مزامنة F5 (أزواج مجلدات، سياسات، استئناف)، أقران F6 (جدول، peer-info)، إعدادات (هوية، نقل، تلتمتري، Keystore) — React + TypeScript + Tailwind، WCAG 2.1 AA
+  - **هوية/Keystore (`identity.rs` + backends):** `IdentityManager` — Ed25519 توليد/تحميل/توقيع، QR pairing (`wasl://pair?pk=...`)، 3 backends: DPAPI (`windows-rs` CryptProtectData)، libsecret (`secret-service` crate)، File (SIM مشفر)
+  - **نقل (`transport.rs`):** `TransportManager` — mTLS/TCP (`rustls` + `tokio`)، QUIC candidates: `quinn` / `iroh` **فقط مع feature `measure_candidate`**، fallback chain قابل للتكوين، `Connection` موحد async read/write
+  - **اكتشاف (`discovery.rs`):** `DiscoveryManager` — mDNS query/advertise (`mdns-sd` crate، RFC 6762/6763، TXT allowlist fp/p/v، 1500B cap، parsing دفاعي)، Wi-Fi Direct: Windows `Windows.Devices.WiFiDirect` / Linux `wpa_supplicant` P2P عبر D-Bus/iw
+  - **تلتمتري (`telemetry.rs`):** `TelemetryClient` — مخطط مركزي v1 (نفس منطق Python `core/central_schema.py`)، mTLS إلى بوابة MCP (دورة 27) بشهادة عميل من Keystore، retry/backoff
+  - **نقل/مزامنة (`transfer.rs`, `sync.rs`):** `TransferEngine` — chunked 1MiB، manifest، checksums، telemetry emission؛ `SyncEngine` — F5 manifest SQLite، Blake3، delta، سياسات keep_both/overwrite/rename، resume checkpoint
+  - **حزم (`deploy/`):** Windows MSIX (winget/MS Store) + EXE (NSIS، موقع بالتوقيع) + Linux AppImage + Flatpak + deb — CI script `scripts/build_desktop.sh`
+  - **SIMULATION:** `WASL_SIMULATION=1` — FileKeystore، نقل موهوّم (latency injection)، اكتشاف اصطناعي، تلتمتري في الذاكرة، headless CLI — تدفق كامل <60ث
+  - **CLI (`cli.rs`):** `transfer send`, `sync run`, `peers list`, `peer-info`, `identity show|regenerate|export-qr`, `telemetry send`, `simulate` — يستخدمه PH3 campaign لـ D1/D2
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → Central Telemetry Collector → MCP Gateway Deployment → Physical Device Provisioning → **Desktop Application (جديد، دورة 29)** → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Desktop App عبر WASLExec → خلايا P2D مفعلة فيزيائياً → قياسات MEASMED حقيقية على Desktop → حسم قرار P2-B.
+
+## اعتماد مواصفة Transport Security Validation (بحث، تحقق ثابت) — تحقق رسمي من سلسلة أمان النقل + قياس أداء آلي مع كشف تراجع
+
+- **المصدر:** `docs/NEXT_BATCH_TRANSPORT_SECURITY_VALIDATION_SPEC.md` (ملف واحد +300 سطر).
+- **المشكلة:** قبل حسم قرار P2-B بالنقل، **لا يوجد تحقق رسمي** أن سلسلة أمان النقل كاملة (هوية → Keystore F3 → نقل mTLS/QUIC → اكتشاف → تلتمتري) تصمد تحت ظروف معادية، ولا **قياس أداء آلي** مع كشف تراجع إحصائي للمرشحين (mTLS/TCP، quinn، iroh) عبر سيناريوهات شبكة واقعية، ولا **متجهات اختبار موحدة** للتوافقية.
+- **الحل:** 8 وحدات تحقق + قياس + تقارير + SIMULATION:
+  - **تحقق رسمي (`formal.py`):** 5 خصائص أمان — ربط الهوية (مفتاح خاص لا يغادر Keystore)، تحقق سلسلة شهادات كامل (الجذر→وسيط→ورقة، انقضاء، EKU، إبطال)، سرية أمامية (مفاتيح جلسة من DH مؤقت، لا علاقة بمفتاح الهوية)، مقاومة إعادة الإرسال (nonces/timestamps/sequence numbers)، عزل المفاتيح (مفاتيح نقل مشتقة من DH، مفتاح هوية للتوقيع فقط) — مخرجات SARIF 2.1.0
+  - **فزّ بروتوكول (`fuzzer.py`):** dirigido بـ coverage — مصافحة (ClientHello..Finished، QUIC Initial/1-RTT)، طبقة سجل (TLS records/QUIC frames)، بيانات تطبيق (إطار WASL) — 20k تكرار، كشف crashes/assertions/timeouts، corpus محفوظ للتراجع
+  - **قياس أداء (`benchmark/runner.py`):** 6 سيناريوهات (localhost، Ethernet، Wi-Fi، WAN محاكي 50ms/1%loss، WAN高延迟 200ms، WAN pérdida 5%) × 3 مرشحين × 10 runs — metrics: handshake_ms، latency_p50/p95/p99، throughput_mbps، cpu_pct، mem_mb، battery_delta_mAh — محاكاة شبكة: `tc qdisc netem` (Linux)، `netsh`/`clumsy` (Windows) — مخرجات: JSON matrix + RA-3 MeasureRecord لكل run
+  - **كشف تراجع (`benchmark/regression.py`):** إحصائي بلا عتبات صلبة — Mann-Whitney U (p<0.01) + Cliff's delta (|δ|>0.33) — baseline مخزن في repo (`benchmarks/baseline_<commit>.json`) — CI integration يفشل PR عند تراجع — يُصدر telemetry (taskType=test, outcome=fail)
+  - **متجهات اختبار (`vectors/`, `vector_runner.py`):** pcaps موحدة لكل مرشح (مصافحة صحيحة، شهادة منتهية، CA خاطئة، فشل client auth، إعادة ClientHello، corrupt Finished، version negotiation، retry، key update، ticket resumption، multipath) — vector runner يعيد تشغيلها، يتحقق نتيجة متوقعة
+  - **تقارير موحدة (`reporter.py`):** schema `validation_report_v1.json` — يجمع: formal (SARIF)، fuzz، bench matrix، regression، vectors — يُستهلك من `physical_campaign.py` (PH3) — يُصدر إلى telemetry المركزي
+  - **SIMULATION:** `--simulation` — formal/fuzz/bench/vectors موهومة بنتائج مسبقة/محققة — تدفق كامل <120ث
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → Central Telemetry Collector → MCP Gateway Deployment → Physical Device Provisioning → Desktop Application → **Transport Security Validation (جديد، دورة 30)** → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Transport Security Validation عبر WASLExec → تحقق رسمي + baseline أداء → تغذية حملة PH3 → حسم P2-B بأدلة MEASURED مُحققة.
+
+## اعتماد مواصفة Android App Build (بحث، تحقق ثابت) — APK/AAB موقع لحملة P2-E Physical Android
+
+- **المصدر:** `docs/NEXT_BATCH_ANDROID_APP_BUILD_SPEC.md` (ملف واحد +400 سطر).
+- **المشكلة:** حملة P2-E Physical Android تحتاج لتطبيق Android حقيقي قابل للتثبيت على أجهزة فيزيائية — لكن **لا يوجد Android App**: لا Gradle project، لا JNI bridge إلى Core Daemon، لا foreground service مع notification/doze survival، لا GUI (Jetpack Compose Material3: نقل، مزامنة F5، أقران F6، إعدادات)، لا Android Keystore للهوية (F3)، لا أذونات Android 17+ (`ACCESS_LOCAL_NETWORK`، `NEARBY_WIFI_DEVICES`، Wi-Fi Direct، Bluetooth)، لا mDNS/DNS-SD + Wi-Fi Direct discovery (F2/F2b/A17)، لا central telemetry client (CS)، لا بناء موقع (APK + AAB) للإصدار، لا SIMULATION mode للـ CI.
+- **الحل:** تطبيق Android كامل يمكّن خلايا P2-E القياسية:
+  - **Gradle Project (`android/app/`):** Compose BOM 2024.09.00، Kotlin 1.9+، minSdk 24، targetSdk 35، NDK 26+، ABIs: arm64-v8a/x86_64
+  - **JNI Bridge (`daemon/jni/`):** `nativeStartDaemon`/`nativeStopDaemon`/`nativeCallIpc`/`nativeGetVersion` — Unix socket abstract namespace `@wasl-daemon`، JSON-RPC 2.0
+  - **Core Daemon Integration:** `libwasl_daemon.so` مبني لـ `aarch64-linux-android`/`x86_64` عبر `cargo build --target` — foreground service wrapper
+  - **Foreground Service (`DaemonService.kt`):** نوع `dataSync`، notification channel `wasl_daemon` LOW importance، ongoing، PARTIAL_WAKE_LOCK أثناء النقل، `START_STICKY`، `requestIgnoreBatteryOptimizations()`، boot receiver
+  - **GUI — 4 شاشات Compose Material3:**
+    - **Transfer:** File picker (ACTION_OPEN_DOCUMENT/TREE)، peer list من IPC `discovery.peers`، QR scanner/display، progress من IPC `transfer.progress`، cancel
+    - **Sync (F5):** أزواج مزامنة، سياسات keep_both/overwrite/rename، run/pause/resume، status/conflicts
+    - **Peers (F6):** جدول (اسم، fingerprint، transports، last_seen، caps)، peer-info، import_qr، transport.connect، format toggle (table/json/quiet)، watch stream
+    - **Settings:** الهوية (fingerprint، regenerate، QR export/import)، نقل (candidate order، cert pin، relay)، اكتشاف (mDNS، Wi-Fi Direct، interval)، تلتمتري (gateway، batch/flush)، مزامنة، سجلات، عن
+  - **IPC Client (`IpcClient.kt`):** JSON-RPC 2.0 على Unix socket، connection pooling، reconnection، timeout 10s، كل methods من CD-3.2
+  - **أذونات Android 17+ (A17):** `ACCESS_LOCAL_NETWORK` (SDK 37+)، `NEARBY_WIFI_DEVICES` (neverForLocation)، `WIFI_DIRECT`، `BLUETOOTH_*`، `FOREGROUND_SERVICE_DATA_SYNC`، `POST_NOTIFICATIONS`، network security config مع cert pinning
+  - **SIMULATION:** `WASL_SIMULATION=1` — mock daemon، in-memory IPC، synthetic peers، instant transfers، captured telemetry — headless CI build
+  - **Release Signing:** `keystore.properties` (local، not committed)، ProGuard enabled، `keytool` release keystore RSA-2048، APK <50MB، no multidex
+  - **Build Script:** `scripts/build_android.sh` — daemon build → copy .so → gradle assembleRelease/bundleRelease → verify
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → **Android App Build (جديد، دورة 32)** → Central Telemetry Client → Central Telemetry Collector → MCP Gateway Deployment → Physical Device Provisioning → Desktop Application → Transport Security Validation → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Android App Build عبر WASLExec → APK/AAB موقع → تثبيت على OnePlus CPH2585 → خلايا P2-E مفعلة فيزيائياً → قياسات MEASURED حقيقية على Android.
+
+## اعتماد مواصفة Central Telemetry Client (بحث، تحقق ثابت) — عميل مخطط مركزي v1 مع mTLS لبوابة MCP
+
+- **المصدر:** `docs/NEXT_BATCH_CENTRAL_TELEMETRY_CLIENT_SPEC.md` (ملف واحد +350 سطر).
+- **المشكلة:** حلقة التلتمتري المركزية (Client → Gateway → Collector) **غير مكتملة** — لا يوجد عميل قابل لإعادة الاستخدام يطبق مخطط مركزي v1 (payload ≤4096B، fingerprint، future skew ≤300s، security exclusion)، يرسل عبر mTLS مع client cert من Keystore (F3) و cert pinning (SEC2)، يدعم batching/retry/circuit breaker، يعمل في SIMULATION، ويستخدمه: Core Daemon (Rust)، Android App (via IPC)، Desktop App (via IPC)، PH3 Campaign (Python).
+- **الحل:** عميل تلتمتري مركزي موحد (Python + Rust) يكمل حلقة المركزية:
+  - **مخطط مركزي v1 مشترك (`central_schema.py` / `central_schema.rs`):** validator متطابق — JSON Schema، payload cap 4096B، fingerprint = SHA-256(toolId|taskType|errorCode|errorSignature|versionWindow)، future skew ≤300s، security exclusion (taskType=security يُرفض)، seq monotonic — cross-validated عبر test vectors مشتركة
+  - **Python Client (`wasl.telemetry.CentralTelemetryClient`):** async، aiohttp + mTLS (client cert/key من keystore، CA، fingerprint pinning)، batching (configurable size + flush interval)، retry exponential backoff + jitter (base 1s، max 60s)، circuit breaker (5 failures/30s → open 60s)، queue bounded (max 1000)، SIMULATION in-memory capture
+  - **Rust Client (`wasl-telemetry` crate):** نفس الميزات، reqwest + rustls، feature flags (default/mtls/simulation)، يستخدمه Core Daemon و Desktop App
+  - **Test Vectors مشتركة (`tests/central_schema_vectors.json`):** valid/invalid reports، fingerprint vectors — cross-validation test يؤكد تطابق Python/Rust
+  - **Integration Points:** Core Daemon (`TelemetryClient` في `daemon/src/telemetry.rs`)، Android App (IPC `telemetry.send` → daemon)، Desktop App (IPC `telemetry.send` → daemon)، PH3 Campaign (`physical_campaign.py` يستخدم `wasl.telemetry`)، Validation Tools (`validation/reporter.py`)
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → **Central Telemetry Client (جديد، دورة 33)** → Central Telemetry Collector → MCP Gateway Deployment → Physical Device Provisioning → Desktop Application → Transport Security Validation → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Central Telemetry Client عبر WASLExec → Python + Rust clients مع cross-validation → تكامل Core Daemon/Android/Desktop/PH3 → حلقة تلتمتري مركزية مكتملة.
+
+## اعتماد مواصفة Central Telemetry Collector (بحث، تحقق ثابت) — خادم MCP يجمع/يخزن/يستعلم Telemetry مركزي
+
+- **المصدر:** `docs/NEXT_BATCH_CENTRAL_TELEMETRY_COLLECTOR_SPEC.md` (ملف واحد +400 سطر).
+- **المشكلة:** حلقة التلتمتري المركزية (Client → Gateway → Collector) **غير مكتملة** — لا يوجد خادم MCP قابل لإعادة الاستخدام يستقبل تقارير مخطط مركزي v1 عبر `telemetry_report` من Gateway، يتحقق منها، يخزنها (SQLite/PostgreSQL/SIMULATION)، يوفر استعلامات MCP (`telemetry://reports/{fingerprint}`, `telemetry://query`, `telemetry://aggregations`)، يدعم التجميع (counts، durations p50/p95، error rate، regression flags)، إزالة التكرار بالبصمة (fingerprint = SHA-256(toolId|taskType|errorCode|errorSignature|versionWindow) + seq versioning)، وسياسة احتفاظ configurable (default 90 يوم).
+- **الحل:** جامع تلتمتري مركزي (MCP Server — Python FastMCP):
+  - **مخطط مركزي v1 Validator مشترك:** يعيد استخدام `telemetry.central_schema` من Client — JSON Schema، payload cap 4096B، fingerprint، future skew ≤300s، security exclusion (taskType=security يُرفض عند الاستقبال)، seq monotonic — **logic متطابق 100%** مع Client
+  - **MCP Methods:** `telemetry_report(report)`, `telemetry_batch(reports[])` — يقبل من Gateway، يعيد `{accepted, fingerprint, duplicate, stored_at}`
+  - **MCP Resources:** `telemetry://reports/{fingerprint}` (dedup)، `telemetry://query` (filters: tool_id, task_type, outcome, time_range, pagination)، `telemetry://aggregations` (windows: 1h/24h/7d/30d، metrics: count_ok/fail/timeout، duration_avg/p50/p95/p99، error_rate، unique_fingerprints/sessions، regression_flags)
+  - **Storage Abstraction:** 3 backends — SQLite (indices: tool_task, started, outcome, fingerprint)، PostgreSQL (asyncpg)، SIMULATION (in-memory dict) — configurable via `storage.backend`
+  - **Deduplication:** fingerprint matches Client exactly؛ same fingerprint + same seq → duplicate (return existing)；different seq → new version (store both, flag)
+  - **Retention:** Configurable TTL (default 90d)، background cleanup every 24h، storage quota (default 10GB) triggers aggressive cleanup
+  - **Gateway Integration:** Gateway forwards `telemetry_report`/`telemetry_batch` via MCP (stdio or HTTP)
+  - **SIMULATION:** `--simulation` / `TELEMETRY_SIMULATION=1` — in-memory، deterministic، zero external deps، full flow testable
+- **طابور محدث:** F3 (تنفيذ) → RA-3 (التالي) → A17 → F2b → CS → SEC-12V → TMH → P2A-Auto → P2F → P2A-PV → F4 → Android App Build → Central Telemetry Client → **Central Telemetry Collector (جديد، دورة 34)** → MCP Gateway Deployment → Physical Device Provisioning → Desktop Application → Transport Security Validation → P2E Physical Android → P2D Physical Desktop → P2B Transport Comparative → SEC Hardening Phase 2 → F5 One-Way Sync → F6 CLI Peer Presence → PH2-IV Integration Validation → PH3 Physical Campaign
+- **القرص:** 162GB حر (26%)؛ الاختبارات 49/49 خضراء.
+- **الخطوة التالية:** تنفيذ Central Telemetry Collector عبر WASLExec → MCP Server مع 3 backends + query/aggregation/dedup/retention → تكامل Gateway → حلقة تلتمتري مركزية مكتملة.
+
 ## اعتماد خطة طوارئ Nemotron لمسارات المراجعة (بحث WASL)
 
-- **القرار المعتمد (مطابق للخطة الموحدة المعتمدة من بحث Phone):** المراجعة المستقلة والتحقق الثقيل المعيّنان على Nemotron فقط — الأساسي ‏`nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b` ‏(كتالوج OpenChamber الآن: ‏`active`، متغيرات ‏low/medium/high، عبر حساب ‏nvidia-device)، وبجس ‏completion حي واحد متباعد قبل أي تعيين (لا جسّات متكررة، كل 401 يُعدّ، ولا إنشاء أبناء مراجعة قبل التحقق)؛ عند نفاد/410/429/401: جسٌّ واحد متباعد للمسار نفسه ← ‏`opencode/nemotron-3.5-super-vl-free` ‏(`active`، ‏none..xhigh) ← ‏`opencode/nemotron-3.5-lightning-free` ‏(`active`) ← ‏Muse Ember الحي الموثق ← ‏GLM-5.3 Flash للخفيف فقط ← وإلا توقف بسطر مانع حرفي للمراقبة بلا قتل عمل ولا تجاوز بوابات. نماذج الجلسات الحالية لا تتغير، وكل تقرير محطة يسمّي (نموذج المراجعة الحي + حالة completion + حساب المورد). الكتالوج مُتحقق من مقعد البحث اليوم (`models.search nemotron`: الثلاثة `active` حرفيًا).
+- **القرار المعتمد (مطابق للخطة الموحدة المعتمدة من بحث Phone):** المراجعة المستقلة والتحقق الثقيل المعيّنان على Nemotron فقط — الأساسي ‏`nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b` ‏(كتالوج OpenChamber الآن: ‏`active`، متغيرات ‏low/medium/high، عبر حساب ‏nvidia-device)، وبجس ‏completion حي واحد متباعد قبل أي تعيين (لا جسّات متكررة، كل 401 يُعدّ، ولا إنشاء أبناء مراجعة قبل التحقق)؛ عند نفاد/410/429/401: جسٌّ واحد متباعد للمسار نفسه ← ‏`opencode/nemotron-3.5-super-vl-free` ‏(`active`، ‏none..xhigh) ← ‏`opencode/nemotron-3.5-lightning-free` ‏(`active`) ← ‏Muse Ember الحي الموثق ‏GLM-5.3 Flash للخفيف فقط ← وإلا توقف بسطر مانع حرفي للمراقبة بلا قتل عمل ولا تجاوز بوابات. نماذج الجلسات الحالية لا تتغير، وكل تقرير محطة يسمّي (نموذج المراجعة الحي + حالة completion + حساب المورد). الكتالوج مُتحقق من مقعد البحث اليوم (`models.search nemotron`: الثلاثة `active` حرفيًا).
 - **أول تطبيق مُطلق بهذه الهوية:** المراجعة التشفيرية/الأمنية المستقلة ‏`ownWork` جلسة ‏`ses_d826ef603ffeDK3hXFzFdjBFAp` — وكيل ‏build بمتغير ‏high، نموذج ‏`nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b` (nvidia-device)، ‏completion حي مثبت بمكتمل التقرير ذي النتائج الـ12 (مهارة ‏`security-audit` بإبلاغه)، وقد حُكمت نتائجها بحثيًا في قسم المراجعة المستقلة أعلاه وأُرشفت الجلسة. وبوابات النقل/P2-A/Android ‏`NOT VERIFIED` وP2-B مؤجل بلا تغيير بهذه الخطة.

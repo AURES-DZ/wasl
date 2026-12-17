@@ -13,10 +13,3 @@ buildscript {
         gradlePluginPortal()
     }
 }
-
-allprojects {
-    repositories {
-        google()
-        mavenCentral()
-    }
-}

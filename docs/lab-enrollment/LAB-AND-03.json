@@ -1,0 +1,17 @@
+{
+  "cell_id": "LAB-AND-03",
+  "description": "A2 Galaxy S24 — Unrestricted",
+  "model": "Galaxy S24",
+  "oem": "Samsung",
+  "os_version_exact": null,
+  "os_build": null,
+  "security_patch": null,
+  "arch": "arm64",
+  "wasl_commit": null,
+  "network_env": null,
+  "battery_opt_state": "unrestricted",
+  "permissions_state": null,
+  "verdict": "NOT VERIFIED",
+  "enrolled_at": null,
+  "notes": "Template only. Fill all null fields during actual device enrollment per PHASE2_MEASUREMENT_RUNBOOK.md §2. No fabricated values allowed. Exact Android version differs from A1 (Pixel 8) — must be documented at enrollment."
+}

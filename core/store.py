@@ -9,8 +9,7 @@ rename_journal, job_events, settings.
 
 At-rest classification (plan G-3 / SUP-2): manifest JSON — the only
 record holding file names/paths — is encrypted with ChaCha20-Poly1305
-under a per-device storage key kept OUTSIDE the database (0600 file in
-this simulation build; OS keystore/TPM on real platforms, still to do).
+under a per-device storage key kept in OS keystore (F3) or 0600 file fallback.
 sqlite files are created 0600. Activity rows never contain file
 contents or secrets. Secure drop deletes manifest+chunks and truncates
 the WAL; physical flash erasure is NOT guaranteed (stated honestly).
@@ -25,8 +24,11 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+from .keystore import KeyStore, FileKeyStore, create_keystore, migrate_from_file
 
 POLICIES = ("immediately", "when_available", "wifi_only", "charging_only",
             "night_sync", "manual_approval")
@@ -150,6 +152,8 @@ _DEFAULT_SETTINGS = {
     "mdns_enabled": "1",
     "mdns_query_timeout_s": "2",
     "mdns_retry": "2",
+    # F3 Platform Keystore: auto|android|dpapi|libsecret|file
+    "keystore_backend": "auto",
 }
 
 
@@ -208,13 +212,19 @@ class Store:
         c.execute("PRAGMA busy_timeout=30000")
         return c
 
-    def __init__(self, data_dir: str | Path):
+    def __init__(
+        self,
+        data_dir: str | Path,
+        keystore_backend: Optional[str] = None,
+        simulation: bool = True,
+    ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.data_dir, 0o700)
         self.db_path = self.data_dir / "wasl.db"
         self._tls = threading.local()
-        self._storage_key = self._load_or_create_storage_key()
+
+        # First, create connection and initialize schema
         self.conn = self._new_conn()
         try:
             os.chmod(self.db_path, 0o600)
@@ -224,25 +234,48 @@ class Store:
         for k, v in _DEFAULT_SETTINGS.items():
             self.conn.execute(
                 "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+
+        # Now read keystore_backend from settings (or use passed parameter)
+        backend = keystore_backend or self.get_setting("keystore_backend", "auto")
+        self._keystore = create_keystore(backend, self.data_dir, simulation=simulation)
+
+        # Load or create storage key using keystore
+        self._storage_key = self._load_or_create_storage_key()
         self._aead = ChaCha20Poly1305(self._storage_key)
 
     # ------------------------------------------------------------- key / crypto
     def _load_or_create_storage_key(self) -> bytes:
+        # Try keystore first
+        key = self._keystore.load_storage_key()
+        if key is not None:
+            return key
+
+        # Fallback to file (legacy) — SEC-2: tighten BEFORE reading
         key_path = self.data_dir / "storage.key"
         if key_path.exists():
-            # SEC-2: tighten BEFORE reading; fail closed if tightening
-            # fails (never read a loosely-permissioned key silently).
             try:
                 os.chmod(key_path, 0o600)
             except OSError as exc:
                 raise PermissionError("storage_key_chmod_failed") from exc
-            return key_path.read_bytes()
+            key = key_path.read_bytes()
+
+            # Attempt migration to keystore if not file backend
+            if self._keystore.name != "file":
+                # Delete file BEFORE storing in keystore (F3-1.6 check)
+                try:
+                    key_path.unlink()
+                except OSError:
+                    pass
+                self._keystore.store_storage_key(key)
+                # Verify migration worked
+                migrated = self._keystore.load_storage_key()
+                if migrated != key:
+                    raise RuntimeError("storage key migration verification failed")
+            return key
+
+        # Generate new key and store in keystore
         key = os.urandom(32)
-        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, key)
-        finally:
-            os.close(fd)
+        self._keystore.store_storage_key(key)
         return key
 
     def encrypt_blob(self, plaintext: bytes) -> bytes:

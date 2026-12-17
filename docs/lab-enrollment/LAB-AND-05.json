@@ -1,0 +1,17 @@
+{
+  "cell_id": "LAB-AND-05",
+  "description": "A3 Xiaomi 14 — Unrestricted",
+  "model": "Xiaomi 14",
+  "oem": "Xiaomi",
+  "os_version_exact": null,
+  "os_build": null,
+  "security_patch": null,
+  "arch": "arm64",
+  "wasl_commit": null,
+  "network_env": null,
+  "battery_opt_state": "unrestricted",
+  "permissions_state": null,
+  "verdict": "NOT VERIFIED",
+  "enrolled_at": null,
+  "notes": "Template only. Fill all null fields during actual device enrollment per PHASE2_MEASUREMENT_RUNBOOK.md §2. No fabricated values allowed. Exact Android version under HyperOS differs from A1/A2 — must be documented at enrollment."
+}

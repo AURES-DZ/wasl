@@ -1,0 +1,17 @@
+{
+  "cell_id": "LAB-AND-06",
+  "description": "A3 Xiaomi 14 — Optimized",
+  "model": "Xiaomi 14",
+  "oem": "Xiaomi",
+  "os_version_exact": null,
+  "os_build": null,
+  "security_patch": null,
+  "arch": "arm64",
+  "wasl_commit": null,
+  "network_env": null,
+  "battery_opt_state": "optimized",
+  "permissions_state": null,
+  "verdict": "NOT VERIFIED",
+  "enrolled_at": null,
+  "notes": "Template only. Fill all null fields during actual device enrollment per PHASE2_MEASUREMENT_RUNBOOK.md §2. No fabricated values allowed. HyperOS battery optimization state. Separate OEM state from LAB-AND-05 — do not merge. Variance slot."
+}

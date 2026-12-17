@@ -196,9 +196,12 @@ class DeviceDaemon:
                 conn.send({"type": "hello_reject", "reason": "revoked"})
                 return
             conn.send({"type": "hello_ok", "info": tx.my_info(self.identity)})
-            hdr, _ = conn.recv()
+            hdr, payload = conn.recv()
             if hdr.get("type") == "session_init":
                 self.receiver.handle_session(conn, self.store.get_peer(peer["peer_fp"]), hdr)
+            elif hdr.get("type") == "quick_payload":
+                from .quick import handle_quick_payload
+                handle_quick_payload(conn, payload, self.receive_root, self.store, peer["peer_fp"])
         except (ssl.SSLError, OSError, tx.ProtocolError, TransferError, KeyError,
                 ValueError, IndexError, json.JSONDecodeError):
             # A failed/foreign connection must never take the daemon down.
@@ -532,6 +535,8 @@ class DeviceDaemon:
             return self._revoke(args["peer_fp"])
         if cmd == "send":
             return self._send(args)
+        if cmd == "send_quick":
+            return self._send_quick(args)
         if cmd == "approve":
             job = store.get_job(args["job_id"])
             if job is None:
@@ -963,6 +968,56 @@ class DeviceDaemon:
                              reason="manual_approval_required")
             job = store.get_job(job["job_id"])
         return {"ok": True, "job": self._job_view(job)}
+
+    def _send_quick(self, args: dict) -> dict:
+        """Send a quick text/link/json payload to a paired peer (F4)."""
+        from .quick import send_quick_payload, MAX_QUICK_PAYLOAD
+        store = self.store
+        peer_fp = args["peer_fp"]
+        content = args.get("content", "")
+        qtype = args.get("qtype", "text")
+        peer = store.get_peer(peer_fp)
+        if peer is None:
+            return {"ok": False, "error": "unknown_peer_needs_pairing"}
+        if peer["trust_level"] == "revoked":
+            return {"ok": False, "error": "peer_revoked"}
+        if peer["trust_level"] not in ("trusted", "limited"):
+            return {"ok": False, "error": "peer_not_trusted"}
+        # Validate payload size
+        payload_bytes = content.encode("utf-8")
+        if len(payload_bytes) > MAX_QUICK_PAYLOAD:
+            return {"ok": False, "error": f"payload exceeds {MAX_QUICK_PAYLOAD} bytes"}
+        # Resolve address via discovery orchestrator
+        result = self.orchestrator.resolve(peer_fp, job_id=None)
+        if not result["ok"]:
+            return {"ok": False, "error": "peer_unavailable",
+                    "detail": result["attempts"][0]["result"] if result["attempts"] else "no route"}
+        # Connect and do hello exchange (same as transfer)
+        conn = None
+        try:
+            conn = self._connect_tls(result["addr"])
+            # SEC-1: pin expected server fingerprint before any signed hello
+            _expected_fp = set()
+            if peer:
+                for _k in ("cert_fp", "peer_fp"):
+                    if peer.get(_k):
+                        _expected_fp.add(peer[_k])
+            if not _expected_fp:
+                _expected_fp.add(peer_fp)
+            reply = tx.client_hello(conn, self.identity, expected_fp=_expected_fp)
+            if reply.get("type") == "hello_reject":
+                why = reply.get("reason", "")
+                return {"ok": False, "error": f"hello_rejected:{why}"}
+            # Send quick payload
+            reply = send_quick_payload(conn, content)
+        except (OSError, ssl.SSLError, tx.ProtocolError) as exc:
+            return {"ok": False, "error": f"transport_failed: {exc}"}
+        finally:
+            if conn is not None:
+                conn.close()
+        if reply.get("type") != "quick_ok":
+            return {"ok": False, "error": f"peer_rejected: {reply.get('reason', reply.get('type'))}"}
+        return {"ok": True, "peer_fp": peer_fp, "type": reply.get("qtype"), "saved_as": reply.get("saved_as")}
 
     def _resolve_conflict(self, args: dict) -> dict:
         store = self.store

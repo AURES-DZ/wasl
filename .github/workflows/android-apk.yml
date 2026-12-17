@@ -43,10 +43,14 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          api-level: 35
-          ndk-version: r27b
-          build-tools: 35.0.0
-          cmake-version: 3.22.1
+          cmdline-tools-version: 13114758
+          accept-android-sdk-licenses: true
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;27.0.12077973
+            cmake;3.22.1
+            platform-tools
 
       - name: Cache Gradle packages
         uses: actions/cache@v4
@@ -157,7 +161,14 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          api-level: 35
+          cmdline-tools-version: 13114758
+          accept-android-sdk-licenses: true
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;27.0.12077973
+            cmake;3.22.1
+            platform-tools
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew
@@ -192,7 +203,14 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          api-level: 35
+          cmdline-tools-version: 13114758
+          accept-android-sdk-licenses: true
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
+            ndk;27.0.12077973
+            cmake;3.22.1
+            platform-tools
 
       - name: Make gradlew executable
         run: chmod +x android/gradlew

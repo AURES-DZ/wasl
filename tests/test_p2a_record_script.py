@@ -71,7 +71,7 @@ class TestP2ARecordScript(unittest.TestCase):
         self.assertEqual(cm.exception.field, "src_path")
         with self.assertRaises(mod.RecordRejected) as cm:
             mod.build_record({"cell": "X", "bogus_field": 1})
-        self.assertEqual(cm.exception.kind, "unknown_field")
+        self.assertEqual(cm.exception.kind, "measure_record_unknown_field")
 
     def test_section4_completeness_gates(self):
         # RA-3/F1: M2 requires kill_proof{done<total ints}; M1/M4
@@ -82,7 +82,7 @@ class TestP2ARecordScript(unittest.TestCase):
         def rejected(fields, field):
             with self.assertRaises(mod.RecordRejected) as cm:
                 mod.build_record(dict(base, **fields))
-            self.assertEqual(cm.exception.kind, "incomplete_measure_fields")
+            self.assertEqual(cm.exception.kind, "measure_record_incomplete_measure_fields")
             self.assertEqual(cm.exception.field, field)
 
         rejected({"scenario": "M2"}, "kill_proof")
@@ -110,7 +110,7 @@ class TestP2ARecordScript(unittest.TestCase):
         with self.assertRaises(mod.RecordRejected) as cm:
             mod.build_record(dict(base, scenario="M2", kill_proof={
                 "done_bytes_at_kill": 1, "total_bytes": 2, "bogus_sub": 3}))
-        self.assertEqual(cm.exception.kind, "unknown_field")
+        self.assertEqual(cm.exception.kind, "measure_record_unknown_kill_proof_field")
 
 
 if __name__ == "__main__":

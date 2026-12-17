@@ -2,9 +2,9 @@
 
 Identity model:
 - One Ed25519 keypair per device (signing + TLS identity). The private
-  key lives in the device data dir with mode 0600 in this simulation
-  build. On real platforms it must move to the OS keystore/TPM
-  (plan SUP-2) — that adapter is a documented shell, not claimed here.
+  key lives in the OS keystore (Android Keystore, Windows DPAPI, Linux libsecret)
+  or 0600 files as fallback (F3). On real platforms it must move to the
+  OS keystore/TPM — this implementation provides the abstraction.
 - A self-signed certificate (CN = device_id) binds the key to mutual
   TLS. The fingerprint peers pin at pairing time is
   SHA-256(cert DER), shown grouped like Syncthing-style fingerprints.
@@ -29,24 +29,14 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.x509.oid import NameOID
 
-
-def _write_private(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+from .keystore import KeyStore, FileKeyStore, create_keystore, migrate_from_file
 
 
 def fingerprint_of_der(der: bytes) -> str:
@@ -64,6 +54,7 @@ class DeviceIdentity:
     name: str
     private_key: ed25519.Ed25519PrivateKey
     certificate: x509.Certificate
+    keystore: Optional[KeyStore] = None
 
     @property
     def public_key(self):
@@ -90,6 +81,24 @@ class DeviceIdentity:
     def key_pem_path(self) -> Path:
         return self.data_dir / "identity.key.pem"
 
+    def _serialize_private_key(self) -> bytes:
+        return self.private_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption())
+
+    def _serialize_cert(self) -> bytes:
+        return self.certificate.public_bytes(serialization.Encoding.PEM)
+
+    def persist_keys(self) -> None:
+        """Persist private key and certificate to keystore."""
+        if self.keystore:
+            self.keystore.store_identity_key(self._serialize_private_key(), self._serialize_cert())
+        else:
+            # Fallback to file (legacy)
+            _write_private(self.data_dir / "identity.key.pem", self._serialize_private_key())
+            (self.data_dir / "identity.cert.pem").write_bytes(self._serialize_cert())
+
 
 def _self_signed_cert(private_key, device_id: str, name: str):
     now = datetime.now(timezone.utc)
@@ -112,45 +121,88 @@ def _self_signed_cert(private_key, device_id: str, name: str):
     return builder.sign(private_key, None)  # Ed25519: algorithm must be None
 
 
-def create_identity(data_dir: str | Path, name: str) -> DeviceIdentity:
+def create_identity(
+    data_dir: str | Path,
+    name: str,
+    keystore_backend: str = "auto",
+    simulation: bool = True,
+) -> DeviceIdentity:
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(data_dir, 0o700)
-    if (data_dir / "identity.key.pem").exists():
+    if (data_dir / "identity.key.pem").exists() or (data_dir / "identity.json").exists():
         raise FileExistsError(f"identity already exists in {data_dir}")
+
     private_key = ed25519.Ed25519PrivateKey.generate()
     device_id = "wasl-" + uuid.uuid4().hex[:16]
     cert = _self_signed_cert(private_key, device_id, name)
-    _write_private(data_dir / "identity.key.pem", private_key.private_bytes(
+
+    # Create keystore and persist keys
+    keystore = create_keystore(keystore_backend, data_dir, simulation=simulation)
+    pk_pem = private_key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption()))
-    (data_dir / "identity.cert.pem").write_bytes(
-        cert.public_bytes(serialization.Encoding.PEM))
+        serialization.NoEncryption())
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    keystore.store_identity_key(pk_pem, cert_pem)
+
     meta = {"device_id": device_id, "name": name, "created_at": time.time()}
     (data_dir / "identity.json").write_text(json.dumps(meta), encoding="utf-8")
-    return DeviceIdentity(data_dir, device_id, name, private_key, cert)
+    return DeviceIdentity(data_dir, device_id, name, private_key, cert, keystore=keystore)
 
 
-def load_identity(data_dir: str | Path) -> DeviceIdentity:
+def load_identity(
+    data_dir: str | Path,
+    keystore_backend: str = "auto",
+    simulation: bool = True,
+) -> DeviceIdentity:
     data_dir = Path(data_dir)
+    meta_path = data_dir / "identity.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(f"identity.json not found in {data_dir}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    # Try keystore first
+    keystore = create_keystore(keystore_backend, data_dir, simulation=simulation)
+    identity_keys = keystore.load_identity_key()
+
+    if identity_keys is not None:
+        pk_pem, cert_pem = identity_keys
+        private_key = serialization.load_pem_private_key(pk_pem, password=None)
+        cert = x509.load_pem_x509_certificate(cert_pem)
+        return DeviceIdentity(data_dir, meta["device_id"], meta["name"],
+                              private_key, cert, keystore=keystore)
+
+    # Fallback to file (legacy) — SEC-2: tighten permissions BEFORE reading
     key_path = data_dir / "identity.key.pem"
-    # SEC-2: tighten private-key permissions BEFORE reading it; fail
-    # closed if tightening fails (never read a loosely-permissioned
-    # key silently, never return an identity on this path). A 0644
-    # key left by an older build is corrected to 0600 here.
+    cert_path = data_dir / "identity.cert.pem"
     if key_path.exists():
         try:
             os.chmod(key_path, 0o600)
         except OSError as exc:
             raise PermissionError("identity_key_chmod_failed") from exc
+    if not key_path.exists() or not cert_path.exists():
+        raise FileNotFoundError("identity key or cert not found in keystore or files")
+
     key_pem = key_path.read_bytes()
     private_key = serialization.load_pem_private_key(key_pem, password=None)
-    cert = x509.load_pem_x509_certificate(
-        (data_dir / "identity.cert.pem").read_bytes())
-    meta = json.loads((data_dir / "identity.json").read_text(encoding="utf-8"))
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+
+    # Attempt migration to keystore if not file backend
+    if keystore.name != "file":
+        migrated = migrate_from_file(data_dir, keystore)
+        if migrated:
+            # Reload from keystore after migration
+            identity_keys = keystore.load_identity_key()
+            if identity_keys:
+                pk_pem, cert_pem = identity_keys
+                private_key = serialization.load_pem_private_key(pk_pem, password=None)
+                cert = x509.load_pem_x509_certificate(cert_pem)
+                return DeviceIdentity(data_dir, meta["device_id"], meta["name"],
+                                      private_key, cert, keystore=keystore)
+
     return DeviceIdentity(data_dir, meta["device_id"], meta["name"],
-                          private_key, cert)
+                          private_key, cert, keystore=keystore)
 
 
 def public_key_from_b64(b64: str):

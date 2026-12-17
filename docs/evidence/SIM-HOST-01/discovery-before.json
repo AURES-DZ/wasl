@@ -1,0 +1,18 @@
+{
+  "base_commit": "379bc12",
+  "env_label": "simulation on this host (Ubuntu, loopback); NOT a physical cell",
+  "generated_at": 1797445607,
+  "mdns_enabled": false,
+  "peers": [
+    {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "addr": "127.0.0.1:12121",
+      "source": "udp_beacon"
+    },
+    {
+      "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "addr": "127.0.0.1:12122",
+      "source": "udp_beacon"
+    }
+  ]
+}

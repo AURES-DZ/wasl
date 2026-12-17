@@ -442,8 +442,8 @@ class TestOff10WaitingThenResume(unittest.TestCase):
                 if seen.get("rendezvous") == "disabled_zero_cloud":
                     break
                 time.sleep(0.3)
-            self.assertEqual(order[:7], ["cached", "lan", "wifi_direct", "ble",
-                                         "bluetooth", "rendezvous", "relay"])
+            self.assertEqual(order[:7], ["cached", "mdns", "lan", "wifi_direct", "ble",
+                                         "bluetooth", "rendezvous"])
             self.assertEqual(seen["rendezvous"], "disabled_zero_cloud")
             self.assertEqual(seen["relay"], "disabled_zero_cloud")
             self.assertEqual(seen["wifi_direct"], "unavailable_no_adapter_on_this_platform")
@@ -728,9 +728,10 @@ class TestSupplementaryGates(unittest.TestCase):
             job_id = sim.send(src)
             sim.a.wait_job(job_id, {"Completed"}, timeout=90)
             attempts = sim.a.call("discovery_log", {"job_id": job_id})["discovery_log"]
-            first_two = [(r["provider"], r["result"]) for r in attempts[:2]]
-            self.assertEqual(first_two[0], ("cached", "cached_address_unreachable"))
-            self.assertEqual(first_two[1], ("lan", "lan_reachable"))
+            first_three = [(r["provider"], r["result"]) for r in attempts[:3]]
+            self.assertEqual(first_three[0], ("cached", "cached_address_unreachable"))
+            self.assertEqual(first_three[1], ("mdns", "mdns_no_matching_peer"))
+            self.assertEqual(first_three[2], ("lan", "lan_reachable"))
 
 
 if __name__ == "__main__":

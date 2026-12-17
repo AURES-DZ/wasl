@@ -1,0 +1,10 @@
+usage: wasl [-h] [--control CONTROL]
+            {init,daemon,status,peers,notifications,make-qr,pair-scan,revoke,send,job,approve,pause,resume,resolve-conflict,set-env,set-zero-cloud,set-measure-candidate,measure-record,set-diagnostics,set-telemetry,telemetry-export-now,set-relay,set-peer-addr,network-log,discovery-log}
+            ...
+
+positional arguments:
+  {init,daemon,status,peers,notifications,make-qr,pair-scan,revoke,send,job,approve,pause,resume,resolve-conflict,set-env,set-zero-cloud,set-measure-candidate,measure-record,set-diagnostics,set-telemetry,telemetry-export-now,set-relay,set-peer-addr,network-log,discovery-log}
+
+options:
+  -h, --help            show this help message and exit
+  --control CONTROL     loopback control address of a running daemon

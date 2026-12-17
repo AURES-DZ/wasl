@@ -1,0 +1,17 @@
+{
+  "cell_id": "SIM-HOST-01",
+  "description": "D3 Simulation Host (this Ubuntu 24.04 aarch64 host)",
+  "model": "Simulation Host",
+  "oem": "N/A",
+  "os_version_exact": "Ubuntu 24.04 LTS",
+  "os_build": "6.8.0-1018-oem",
+  "security_patch": "N/A",
+  "arch": "aarch64",
+  "wasl_commit": "e1a28f5",
+  "network_env": "loopback only",
+  "battery_opt_state": "N/A",
+  "permissions_state": "N/A",
+  "verdict": "MEASURED_SIMULATION",
+  "enrolled_at": "2026-12-17T02:30:00Z",
+  "notes": "Reference simulation environment only. Explicitly tagged SIMULATION. Does NOT fill any physical cell. Used for SIM-HOST-01 evidence (discovery-before/after, rep-before/after-v1). Not a physical measurement cell."
+}

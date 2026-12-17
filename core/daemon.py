@@ -33,16 +33,24 @@ def _parse_addr(addr: str):
 
 
 class DeviceDaemon:
-    def __init__(self, data_dir: str, tls_port: int, control_port: int,
-                 discovery_port: int, receive_root: str | None = None):
+    def __init__(
+        self,
+        data_dir: str,
+        tls_port: int,
+        control_port: int,
+        discovery_port: int,
+        receive_root: str | None = None,
+        keystore_backend: str = "auto",
+        simulation: bool = True,
+    ):
         self.data_dir = Path(data_dir)
-        self.identity = idmod.load_identity(self.data_dir)
+        self.identity = idmod.load_identity(self.data_dir, keystore_backend=keystore_backend, simulation=simulation)
         self.tls_port = tls_port
         self.control_port = control_port
         self.discovery_port = discovery_port
         self.receive_root = Path(receive_root) if receive_root else self.data_dir / "received"
         self.receive_root.mkdir(parents=True, exist_ok=True)
-        self.store = Store(self.data_dir)
+        self.store = Store(self.data_dir, keystore_backend=keystore_backend, simulation=simulation)
         if not self.store.get_setting("receive_root"):
             self.store.set_setting("receive_root", str(self.receive_root))
         else:
@@ -188,9 +196,12 @@ class DeviceDaemon:
                 conn.send({"type": "hello_reject", "reason": "revoked"})
                 return
             conn.send({"type": "hello_ok", "info": tx.my_info(self.identity)})
-            hdr, _ = conn.recv()
+            hdr, payload = conn.recv()
             if hdr.get("type") == "session_init":
                 self.receiver.handle_session(conn, self.store.get_peer(peer["peer_fp"]), hdr)
+            elif hdr.get("type") == "quick_payload":
+                from .quick import handle_quick_payload
+                handle_quick_payload(conn, payload, self.receive_root, self.store, peer["peer_fp"])
         except (ssl.SSLError, OSError, tx.ProtocolError, TransferError, KeyError,
                 ValueError, IndexError, json.JSONDecodeError):
             # A failed/foreign connection must never take the daemon down.
@@ -448,24 +459,57 @@ class DeviceDaemon:
             return {"ok": True, "device_id": self.identity.device_id,
                     "name": self.identity.name, "fingerprint": self.identity.fingerprint}
         if cmd == "status":
-            return {"ok": True, "device_id": self.identity.device_id,
-                    "name": self.identity.name, "fingerprint": self.identity.fingerprint,
+            # New grouped structure (RA-5) + backward-compat flat keys
+            zero_cloud = store.get_setting("zero_cloud", "1")
+            measure_candidate = store.get_setting("measure_candidate", "off")
+            relay_policy = store.get_setting("relay_policy", "forbidden")
+            network_kind = store.get_setting("network_kind")
+            internet_reachable = store.get_setting("internet_reachable")
+            return {"ok": True,
+                    # Backward-compat flat keys (tests depend on these)
+                    "device_id": self.identity.device_id,
+                    "name": self.identity.name,
+                    "fingerprint": self.identity.fingerprint,
                     "fingerprint_grouped": idmod.group_fingerprint(self.identity.fingerprint),
-                    "zero_cloud": store.get_setting("zero_cloud", "1"),
-                    "measure_candidate": store.get_setting("measure_candidate", "off"),
+                    "zero_cloud": zero_cloud,
+                    "measure_candidate": measure_candidate,
+                    "relay_policy": relay_policy,
+                    "network_kind": network_kind,
+                    "internet_reachable": internet_reachable,
+                    "receive_root": str(self.receive_root),
+                    "recovered_on_boot": self.recovered,
+                    # New grouped structure for readability
+                    "device": {
+                        "device_id": self.identity.device_id,
+                        "name": self.identity.name,
+                        "fingerprint": self.identity.fingerprint,
+                        "fingerprint_grouped": idmod.group_fingerprint(self.identity.fingerprint),
+                    },
+                    "discovery": {
+                        "zero_cloud": zero_cloud,
+                        "measure_candidate": measure_candidate,
+                    },
                     "telemetry": {
                         "diag": {t: telem.tool_effective(store, t) for t in telem.TOOLS},
-                        "zero_cloud_blocks": store.get_setting("zero_cloud", "1") == "1",
+                        "zero_cloud_blocks": zero_cloud == "1",
                         "addr_configured": bool(store.get_setting("telemetry_addr", "")),
                         "pending": len(telem.pending_telemetry_jobs(store)),
                         "last_export_at": store.get_setting("telemetry_last_export_at", "0"),
                         "payload_cap_bytes": telem.PAYLOAD_CAP_BYTES,
                     },
-                    "relay_policy": store.get_setting("relay_policy", "forbidden"),
-                    "network_kind": store.get_setting("network_kind"),
-                    "internet_reachable": store.get_setting("internet_reachable"),
-                    "receive_root": str(self.receive_root),
-                    "recovered_on_boot": self.recovered,
+                    "relay": {
+                        "policy": relay_policy,
+                    },
+                    "network": {
+                        "kind": network_kind,
+                        "internet_reachable": internet_reachable,
+                    },
+                    "storage": {
+                        "receive_root": str(self.receive_root),
+                    },
+                    "runtime": {
+                        "recovered_on_boot": self.recovered,
+                    },
                     "jobs": [self._job_view(j) for j in store.list_jobs()],
                     "peers": store.list_peers(),
                     "notifications_unread": len(store.list_notifications(unread_only=True))}
@@ -491,6 +535,8 @@ class DeviceDaemon:
             return self._revoke(args["peer_fp"])
         if cmd == "send":
             return self._send(args)
+        if cmd == "send_quick":
+            return self._send_quick(args)
         if cmd == "approve":
             job = store.get_job(args["job_id"])
             if job is None:
@@ -623,6 +669,8 @@ class DeviceDaemon:
             return {"ok": True, "measure_candidate": store.get_setting("measure_candidate")}
         if cmd == "measure_record":
             return self._measure_record(args.get("record") or {})
+        if cmd == "measure_run":
+            return self._measure_run(args)
         if cmd == "set_relay":
             for k in ("relay_policy", "rendezvous_enabled", "rendezvous_addr",
                       "relay_enabled", "relay_addr", "relay_self_hosted"):
@@ -662,127 +710,30 @@ class DeviceDaemon:
         return {"ok": False, "error": f"unknown_command:{cmd}"}
 
     # ------------------------------------------------- measurement records
-    _MEASURE_FIELDS = {
-        "cell", "model", "oem", "os_build", "wasl_commit", "scenario", "run",
-        "candidate", "candidate_implemented", "transport_baseline", "network",
-        "verdict", "reason", "duration_s", "bytes_total", "segments_sent_total",
-        "segments_verified", "resent_verified", "resume_first_chunk_s",
-        "resume_complete_s", "discovery_s", "kill_proof", "cpu_pct",
-        "cpu_source", "ram_peak", "ram_source", "pct_start", "pct_end",
-        "pct_per_gib", "mah_per_gib", "temp_start_c", "temp_end_c",
-        "segment_delay_ms", "job_id",
-    }
-    _MEASURE_NETWORK_FIELDS = {"ap", "band", "rtt_ms", "nat_case"}
-    _MEASURE_KILL_FIELDS = {"done_bytes_at_kill", "total_bytes"}
-    _FORBIDDEN_KEY_PARTS = ("path", "secret", "serial", "fingerprint",
-                            "password", "private_key")
-
-    def _measure_scan_forbidden(self, node,top: bool = True):
-        """Return offending field name (no content) or None. Recursive."""
-        import re as _re
-        if isinstance(node, dict):
-            for k, v in node.items():
-                lk = str(k).lower()
-                if lk in ("src", "dest", "peer_fp", "peer_addr", "address",
-                          "ip", "ip_address", "content", "file_content",
-                          "token", "api_key", "dest_dir", "filename",
-                          "file_name", "file_path") \
-                        or any(p in lk for p in self._FORBIDDEN_KEY_PARTS):
-                    return str(k)
-                hit = self._measure_scan_forbidden(v, top=False)
-                if hit:
-                    return hit
-        elif isinstance(node, (list, tuple)):
-            for item in node:
-                hit = self._measure_scan_forbidden(item, top=False)
-                if hit:
-                    return hit
-        elif isinstance(node, str):
-            if _re.fullmatch(r"[0-9a-f]{64}", node.strip()) \
-                    or "PRIVATE KEY" in node or "private_key" in node:
-                return "<value>"
-        return None
 
     def _measure_record(self, record: dict) -> dict:
         store = self.store
         job_id = record.get("job_id") if isinstance(record, dict) else None
-        bad = self._measure_scan_forbidden(record) if isinstance(record, dict) else "<record>"
-        if bad:
-            store.log_event(job_id if isinstance(job_id, str) else None,
-                            "measure_record_rejected", f"field={bad}")
-            return {"ok": False, "error": "measure_record_forbidden_field",
-                    "field": bad}
-        if not isinstance(record, dict):
-            return {"ok": False, "error": "measure_record_not_object"}
-        for k in record:
-            if k not in self._MEASURE_FIELDS:
-                store.log_event(job_id if isinstance(job_id, str) else None,
-                                "measure_record_rejected", f"field={k}")
-                return {"ok": False, "error": "measure_record_unknown_field",
-                        "field": str(k)}
-        for sub, allowed in (("network", self._MEASURE_NETWORK_FIELDS),
-                             ("kill_proof", self._MEASURE_KILL_FIELDS)):
-            sub_obj = record.get(sub)
-            if isinstance(sub_obj, dict):
-                for k in sub_obj:
-                    if k not in allowed:
-                        store.log_event(job_id if isinstance(job_id, str) else None,
-                                        "measure_record_rejected", f"field={k}")
-                        return {"ok": False, "error": "measure_record_unknown_field",
-                                "field": str(k)}
-            elif sub_obj is not None:
-                return {"ok": False, "error": f"measure_{sub}_not_object"}
-        candidate = record.get("candidate")
-        if candidate is not None and not tx.validate_measure_candidate(candidate):
-            return {"ok": False, "error": "invalid_measure_candidate"}
-        scenario = record.get("scenario")
-        if scenario is not None and scenario not in ("M1", "M2", "M3", "M4"):
-            return {"ok": False, "error": "invalid_measure_scenario"}
-        run_no = record.get("run")
-        if run_no is not None and not (isinstance(run_no, int) and 1 <= run_no <= 3):
-            return {"ok": False, "error": "invalid_measure_run"}
-        # RA-3/F1 section-4 completeness (same gate as scripts/p2a_record.py):
-        # M2 requires kill_proof integers with done<total; M1/M4 require
-        # cpu_pct/cpu_source/ram_peak/ram_source. Incomplete records are
-        # rejected as incomplete_measure_fields and never stored.
-        def _incomplete(field):
+
+        # Use shared validation (RA-3)
+        from core.measure_record import validate_measure_record, apply_measure_defaults
+        ok, error, field = validate_measure_record(record)
+        if not ok:
             store.log_event(job_id if isinstance(job_id, str) else None,
                             "measure_record_rejected", f"field={field}")
-            return {"ok": False, "error": "incomplete_measure_fields",
-                    "field": field}
+            return {"ok": False, "error": error, "field": field}
 
-        if scenario == "M2":
-            kp = record.get("kill_proof")
-            if not isinstance(kp, dict):
-                return _incomplete("kill_proof")
-            done_b, total_b = kp.get("done_bytes_at_kill"), kp.get("total_bytes")
-            if not (isinstance(done_b, int) and not isinstance(done_b, bool)
-                    and isinstance(total_b, int) and not isinstance(total_b, bool)
-                    and done_b >= 0 and done_b < total_b):
-                return _incomplete("kill_proof")
-        if scenario in ("M1", "M4"):
-            for f in ("cpu_pct", "cpu_source", "ram_peak", "ram_source"):
-                v = record.get(f)
-                if f in ("cpu_source", "ram_source"):
-                    if not isinstance(v, str) or not v.strip():
-                        return _incomplete(f)
-                elif not isinstance(v, (int, float)) or isinstance(v, bool):
-                    return _incomplete(f)
+        candidate = record.get("candidate")
         job = None
         if job_id is not None:
             job = store.get_job(job_id) if isinstance(job_id, str) else None
             if job is None:
                 return {"ok": False, "error": "job_not_found"}
-        sanitized = {k: v for k, v in record.items() if k != "job_id"}
-        # Daemon-forced semantics: baseline + implemented flag derive from
-        # the candidate, never from operator assertion.
-        sanitized["transport_baseline"] = "mTLS/TCP"
-        sanitized["candidate_implemented"] = (candidate == "mtls-tcp")
+
+        # Build job counters if job exists
+        job_counters = None
         if job is not None:
             counts = store.chunk_counts(job["job_id"])
-            sanitized["bytes_total"] = job["total_bytes"]
-            sanitized["segments_sent_total"] = counts["segments_sent_total"]
-            sanitized["segments_verified"] = counts["chunks"].get("verified", 0)
             sent = {}
             for ev in store.job_events(job["job_id"]):
                 if ev["event"] == "segment_sent":
@@ -793,10 +744,99 @@ class DeviceDaemon:
                 for si in store.verified_segments(job["job_id"], fi):
                     if sent.get(f"{fi}:{si}", 0) > 1:
                         resent += 1
-            sanitized["resent_verified"] = resent
+            job_counters = {
+                "bytes_total": job["total_bytes"],
+                "segments_sent_total": counts["segments_sent_total"],
+                "segments_verified": counts["chunks"].get("verified", 0),
+                "resent_verified": resent,
+            }
+
+        # Apply shared defaults (transport_baseline, candidate_implemented, verdict)
+        sanitized = apply_measure_defaults(record, candidate, job_counters)
+
         store.log_event(job["job_id"] if job else None, "measure_record",
                         json.dumps(sanitized, sort_keys=True)[:4000])
         return {"ok": True, "measure_record": sanitized}
+
+    # ---------------------------------------------------------- measurement run
+    def _measure_run(self, args: dict) -> dict:
+        """Run a single measurement scenario for P2-A."""
+        cell = args.get("cell")
+        scenario = args.get("scenario")
+        run = args.get("run")
+        candidate = args.get("candidate")
+        simulation = args.get("simulation", False)
+
+        if not all([cell, scenario, run, candidate]):
+            return {"ok": False, "error": "missing_required_args"}
+
+        if scenario not in ("M1", "M2", "M3", "M4"):
+            return {"ok": False, "error": "invalid_scenario"}
+        if not (isinstance(run, int) and 1 <= run <= 3):
+            return {"ok": False, "error": "invalid_run"}
+        if not tx.validate_measure_candidate(candidate):
+            return {"ok": False, "error": "invalid_candidate"}
+
+        if simulation:
+            # Return simulated measurement record
+            import time
+            import uuid
+            base_record = {
+                "cell": cell,
+                "model": "SIMULATION",
+                "oem": "WASL",
+                "os_build": "sim",
+                "wasl_commit": "sim",
+                "scenario": scenario,
+                "run": run,
+                "candidate": candidate,
+                "candidate_implemented": (candidate == "mtls-tcp"),
+                "transport_baseline": "mTLS/TCP",
+                "network": {"ap": "sim", "band": "2.4GHz", "rtt_ms": 2, "nat_case": "none"},
+                "verdict": "SIMULATED",
+                "reason": "simulation_mode",
+                "duration_s": 1.5,
+                "bytes_total": 1024 * 1024,
+                "segments_sent_total": 100,
+                "segments_verified": 100,
+                "resent_verified": 0,
+                "resume_first_chunk_s": 0.1,
+                "resume_complete_s": 0.5,
+                "discovery_s": 0.3,
+                "kill_proof": {"done_bytes_at_kill": 512 * 1024, "total_bytes": 1024 * 1024},
+                "cpu_pct": 12.5,
+                "cpu_source": "sim",
+                "ram_peak": 32 * 1024 * 1024,
+                "ram_source": "sim",
+                "pct_start": 85.0,
+                "pct_end": 84.5,
+                "pct_per_gib": 0.5,
+                "mah_per_gib": 10.0,
+                "temp_start_c": 35.0,
+                "temp_end_c": 36.0,
+                "segment_delay_ms": 0,
+                "job_id": str(uuid.uuid4())[:8],
+            }
+            # Apply scenario-specific adjustments
+            if scenario == "M3":
+                base_record["bytes_total"] = 10 * 1024 * 1024
+                base_record["segments_sent_total"] = 1000
+                base_record["segments_verified"] = 1000
+                base_record["duration_s"] = 5.0
+            elif scenario == "M2":
+                base_record["kill_proof"] = {"done_bytes_at_kill": 5 * 1024 * 1024, "total_bytes": 10 * 1024 * 1024}
+            elif scenario in ("M1", "M4"):
+                base_record["cpu_pct"] = 15.0
+                base_record["ram_peak"] = 48 * 1024 * 1024
+
+            store = self.store
+            store.log_event(None, "measure_run", f"cell={cell} scenario={scenario} run={run} candidate={candidate} simulation=1")
+            return {"ok": True, "measure_record": base_record}
+
+        # Physical mode - not implemented, return candidate_not_implemented per P2-B gate
+        store = self.store
+        store.log_event(None, "measure_run", f"cell={cell} scenario={scenario} run={run} candidate={candidate} simulation=0")
+        return {"ok": False, "error": "candidate_not_implemented"}
 
     # ---------------------------------------------------------- pairing
     def _pair_scan(self, qr_text: str, confirm: bool) -> dict:
@@ -923,6 +963,56 @@ class DeviceDaemon:
             job = store.get_job(job["job_id"])
         return {"ok": True, "job": self._job_view(job)}
 
+    def _send_quick(self, args: dict) -> dict:
+        """Send a quick text/link/json payload to a paired peer (F4)."""
+        from .quick import send_quick_payload, MAX_QUICK_PAYLOAD
+        store = self.store
+        peer_fp = args["peer_fp"]
+        content = args.get("content", "")
+        qtype = args.get("qtype", "text")
+        peer = store.get_peer(peer_fp)
+        if peer is None:
+            return {"ok": False, "error": "unknown_peer_needs_pairing"}
+        if peer["trust_level"] == "revoked":
+            return {"ok": False, "error": "peer_revoked"}
+        if peer["trust_level"] not in ("trusted", "limited"):
+            return {"ok": False, "error": "peer_not_trusted"}
+        # Validate payload size
+        payload_bytes = content.encode("utf-8")
+        if len(payload_bytes) > MAX_QUICK_PAYLOAD:
+            return {"ok": False, "error": f"payload exceeds {MAX_QUICK_PAYLOAD} bytes"}
+        # Resolve address via discovery orchestrator
+        result = self.orchestrator.resolve(peer_fp, job_id=None)
+        if not result["ok"]:
+            return {"ok": False, "error": "peer_unavailable",
+                    "detail": result["attempts"][0]["result"] if result["attempts"] else "no route"}
+        # Connect and do hello exchange (same as transfer)
+        conn = None
+        try:
+            conn = self._connect_tls(result["addr"])
+            # SEC-1: pin expected server fingerprint before any signed hello
+            _expected_fp = set()
+            if peer:
+                for _k in ("cert_fp", "peer_fp"):
+                    if peer.get(_k):
+                        _expected_fp.add(peer[_k])
+            if not _expected_fp:
+                _expected_fp.add(peer_fp)
+            reply = tx.client_hello(conn, self.identity, expected_fp=_expected_fp)
+            if reply.get("type") == "hello_reject":
+                why = reply.get("reason", "")
+                return {"ok": False, "error": f"hello_rejected:{why}"}
+            # Send quick payload
+            reply = send_quick_payload(conn, content)
+        except (OSError, ssl.SSLError, tx.ProtocolError) as exc:
+            return {"ok": False, "error": f"transport_failed: {exc}"}
+        finally:
+            if conn is not None:
+                conn.close()
+        if reply.get("type") != "quick_ok":
+            return {"ok": False, "error": f"peer_rejected: {reply.get('reason', reply.get('type'))}"}
+        return {"ok": True, "peer_fp": peer_fp, "type": reply.get("qtype"), "saved_as": reply.get("saved_as")}
+
     def _resolve_conflict(self, args: dict) -> dict:
         store = self.store
         job = store.get_job(args["job_id"])
@@ -968,9 +1058,13 @@ def main(argv=None):
     ap.add_argument("--control-port", type=int, default=22002)
     ap.add_argument("--discovery-port", type=int, default=22003)
     ap.add_argument("--receive-root", default=None)
+    ap.add_argument("--keystore-backend", default="auto", choices=["auto", "android", "dpapi", "libsecret", "file"])
+    ap.add_argument("--simulation", action="store_true", default=True)
     args = ap.parse_args(argv)
     daemon = DeviceDaemon(args.data_dir, args.tls_port, args.control_port,
-                          args.discovery_port, args.receive_root)
+                          args.discovery_port, args.receive_root,
+                          keystore_backend=args.keystore_backend,
+                          simulation=args.simulation)
     daemon.start()
     try:
         while True:

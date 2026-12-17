@@ -77,6 +77,14 @@ V1_FIELDS = ("v", "toolId", "projectId", "taskType", "startedAt",
              "queueDepth", "version", "seq")
 V1_FIELD_SET = frozenset(V1_FIELDS)
 
+# Optional central schema validation (CS conformance self-check)
+try:
+    from core.central_schema import validate_payload as _central_validate_payload
+    from core.central_schema import compute_fingerprint as _central_compute_fingerprint
+except Exception:
+    _central_validate_payload = None
+    _central_compute_fingerprint = None
+
 
 def outcome_of(state: str, reason: str | None = None) -> str | None:
     """Central outcome for a terminal WASL job state, else None (not emitted)."""
@@ -394,16 +402,34 @@ def emit_v1_reports(payload: dict, store=None) -> list[dict]:
         duration_ms = rec.get("duration_ms")
         if not _is_int(duration_ms):
             duration_ms = 0
+
+        # Compute central schema fingerprint for errorSignature
+        # When error_signature is "none" (no real error), use empty string for errorCode
+        # so fingerprint is computed without error component
+        task_type = rec.get("taskType", "runtime")
+        if error_sig == "none":
+            error_code_for_fp = None
+        else:
+            error_code_for_fp = error_sig
+
+        if _central_compute_fingerprint is not None and error_code_for_fp:
+            fp = _central_compute_fingerprint("wasl", task_type, error_code_for_fp, PRODUCT_VERSION)
+        elif error_code_for_fp:
+            # Fallback: use error_code directly as fingerprint (legacy behavior)
+            fp = error_code_for_fp
+        else:
+            fp = ""
+
         reports.append({
             "v": 1,
             "toolId": "wasl",
             "projectId": "wasl",
-            "taskType": rec.get("taskType", "runtime"),
+            "taskType": task_type,
             "startedAt": started_ms,
             "durationMs": max(0, min(duration_ms, DURATION_MS_MAX)),
             "outcome": rec.get("outcome"),
-            "errorCode": error_sig,
-            "errorSignature": error_sig,
+            "errorCode": error_sig if error_code_for_fp else "",
+            "errorSignature": fp,
             "queueDepth": queue_depth,
             "version": PRODUCT_VERSION,
             "seq": seq,
@@ -417,7 +443,10 @@ def validate_v1_reports(reports, generated_at=None) -> list[str]:
     """Central v1 checks: exactly the allowlist fields (required, no
     unknown), central enumerations, per-report cap 4096, startedAt
     skew <=300000ms vs generated_at, durationMs in 0..86400000, and
-    strictly increasing seq (duplicate/regressing rejected)."""
+    strictly increasing seq (duplicate/regressing rejected).
+
+    Additionally runs central schema conformance validation (CS) as
+    optional self-check when core.central_schema is available."""
     errors = []
     prev_seq = 0
     for i, rep in enumerate(reports or []):
@@ -427,6 +456,12 @@ def validate_v1_reports(reports, generated_at=None) -> list[str]:
             continue
         for missing in sorted(V1_FIELD_SET - set(rep)):
             errors.append(f"{tag}_missing:{missing}")
+
+        # Optional central schema validation (CS conformance)
+        if _central_validate_payload is not None:
+            ok, err = _central_validate_payload(rep)
+            if not ok:
+                errors.append(f"{tag}_central_schema:{err}")
         for unknown in sorted(set(rep) - V1_FIELD_SET):
             errors.append(f"{tag}_unknown:{unknown}")
         if len(json.dumps(rep, sort_keys=True).encode()) > PAYLOAD_CAP_BYTES:

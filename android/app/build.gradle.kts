@@ -1,11 +1,11 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
 }
-
-import java.util.Properties
 
 android {
     namespace = "com.wasl.app"
@@ -73,7 +73,7 @@ android {
         kotlinCompilerExtensionVersion = "1.5.11"
     }
 
-    packagingOptions {
+    packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1,LICENSE,NOTICE}"
         }
@@ -82,6 +82,7 @@ android {
         }
     }
 
+    ndkVersion = "26.1.10909125"
     ndk {
         abiFilters = listOf("arm64-v8a", "x86_64")
     }

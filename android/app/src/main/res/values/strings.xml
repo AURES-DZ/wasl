@@ -1,0 +1,111 @@
+<resources>
+    <string name="app_name">WASL</string>
+    <string name="app_short_name">WASL</string>
+
+    <!-- Navigation -->
+    <string name="nav_transfer">Transfer</string>
+    <string name="nav_sync">Sync</string>
+    <string name="nav_peers">Peers</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Transfer Screen -->
+    <string name="transfer_send">Send</string>
+    <string name="transfer_receive">Receive</string>
+    <string name="transfer_pick_files">Pick Files</string>
+    <string name="transfer_pick_folder">Pick Folder</string>
+    <string name="transfer_scan_qr">Scan QR</string>
+    <string name="transfer_my_qr">My QR Code</string>
+    <string name="transfer_no_peers">No peers found</string>
+    <string name="transfer_connecting">Connecting…</string>
+    <string name="transfer_sending">Sending…</string>
+    <string name="transfer_receiving">Receiving…</string>
+    <string name="transfer_complete">Transfer Complete</string>
+    <string name="transfer_failed">Transfer Failed</string>
+    <string name="transfer_cancel">Cancel</string>
+
+    <!-- Sync Screen -->
+    <string name="sync_title">Folder Sync</string>
+    <string name="sync_create_pair">Create Sync Pair</string>
+    <string name="sync_source">Source</string>
+    <string name="sync_destination">Destination</string>
+    <string name="sync_policy">Policy</string>
+    <string name="sync_policy_keep_both">Keep Both</string>
+    <string name="sync_policy_overwrite">Overwrite</string>
+    <string name="sync_policy_rename">Rename</string>
+    <string name="sync_run">Run Sync</string>
+    <string name="sync_pause">Pause</string>
+    <string name="sync_resume">Resume</string>
+    <string name="sync_no_pairs">No sync pairs configured</string>
+
+    <!-- Peers Screen -->
+    <string name="peers_title">Discovered Peers</string>
+    <string name="peers_name">Name</string>
+    <string name="peers_fingerprint">Fingerprint</string>
+    <string name="peers_transports">Transports</string>
+    <string name="peers_last_seen">Last Seen</string>
+    <string name="peers_capabilities">Capabilities</string>
+    <string name="peers_action_info">Info</string>
+    <string name="peers_action_pair">Pair</string>
+    <string name="peers_action_connect">Connect</string>
+    <string name="peers_format_table">Table</string>
+    <string name="peers_format_json">JSON</string>
+    <string name="peers_format_quiet">Quiet</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_identity">Identity</string>
+    <string name="settings_fingerprint">Fingerprint</string>
+    <string name="settings_regenerate_identity">Regenerate Identity</string>
+    <string name="settings_export_qr">Export QR</string>
+    <string name="settings_import_qr">Import QR</string>
+    <string name="settings_transport">Transport</string>
+    <string name="settings_candidate_order">Candidate Order</string>
+    <string name="settings_cert_pin">Cert Pin (SHA-256)</string>
+    <string name="settings_relay">Enable Relay</string>
+    <string name="settings_discovery">Discovery</string>
+    <string name="settings_mdns">mDNS</string>
+    <string name="settings_wifi_direct">Wi-Fi Direct</string>
+    <string name="settings_advertise_interval">Advertise Interval (s)</string>
+    <string name="settings_telemetry">Telemetry</string>
+    <string name="settings_telemetry_enable">Enable Telemetry</string>
+    <string name="settings_gateway_url">Gateway URL</string>
+    <string name="settings_batch_flush">Batch / Flush</string>
+    <string name="settings_sync">Sync</string>
+    <string name="settings_checkpoint_interval">Checkpoint Interval (s)</string>
+    <string name="settings_manifest_db">Manifest DB Location</string>
+    <string name="settings_logs">Logs</string>
+    <string name="settings_log_level">Log Level</string>
+    <string name="settings_view_logs">View Recent Logs</string>
+    <string name="settings_about">About</string>
+    <string name="settings_version">Version</string>
+    <string name="settings_daemon_version">Daemon Version</string>
+    <string name="settings_licenses">Licenses</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_daemon">WASL Daemon</string>
+    <string name="notification_channel_transfers">Transfers</string>
+    <string name="notification_daemon_running">WASL running — tap to open</string>
+    <string name="notification_transfer_incoming">Incoming transfer</string>
+    <string name="notification_transfer_progress">Transfer in progress</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="notification_action_open">Open</string>
+
+    <!-- Permissions -->
+    <string name="permission_rationale_network">WASL needs network access to discover peers and transfer files.</string>
+    <string name="permission_rationale_nearby">WASL uses Nearby Connections for peer discovery.</string>
+    <string name="permission_rationale_bluetooth">WASL uses Bluetooth for peer discovery.</string>
+    <string name="permission_rationale_wifi_direct">WASL uses Wi-Fi Direct for high-speed transfers.</string>
+    <string name="permission_rationale_camera">WASL needs camera for QR code scanning.</string>
+    <string name="permission_rationale_notifications">WASL shows transfer notifications.</string>
+    <string name="permission_rationale_storage">WASL needs storage access for file transfers.</string>
+
+    <!-- Errors -->
+    <string name="error_daemon_not_running">Daemon not running</string>
+    <string name="error_ipc_failed">IPC communication failed</string>
+    <string name="error_no_peers">No peers available</string>
+    <string name="error_transfer_failed">Transfer failed</string>
+    <string name="error_permission_denied">Permission denied</string>
+
+    <!-- SIMULATION -->
+    <string name="simulation_mode_banner">SIMULATION MODE — No daemon, synthetic peers</string>
+</resources>

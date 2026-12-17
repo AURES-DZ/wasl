@@ -1,10 +1,10 @@
 # WASL — خطة الاستعادة عند كل محطة (Recovery Plan)
 
 > قاعدة المشروع: كل محطة تنفيذ تُغلق بخطة استعادة محدّثة هنا قبل إعلانها.
-> المستودع محلي فقط (لا GitHub، لا سحابة) في هذه المرحلة.
+> المستودع اليوم عام في `AURES-DZ/wasl` (افتراضي `main`)؛ المنتج نفسه يبقى Local-first / Zero-Cloud افتراضياً. خطوات الاستعادة أدناه تظل كما هي.
 
 ## استعادة المستودع نفسه
-- كل دفعة = commit محلي واحد (أو أكثر مرقّمة) بلا remote: `git log --oneline`, `git status`.
+- كل دفعة = commit محلي واحد (أو أكثر مرقّمة): `git log --oneline`, `git status`.
 - التراجع عن دفعة: `git revert <commit>` (لا reset عنيف على عمل معلن) أو `git checkout <commit> -- <path>` لملف واحد.
 - لا أسرار في git أبدًا: مفاتيح الأجهزة وبياناتها تحت مجلدات runtime متجاهَلة في `.gitignore` (`data/`, `devices-sim/`).
 - التحقق من سلامة النصوص المرجعية: `docs/WASL_PROPOSAL_NOTES.md`, `docs/EMERGENCY_OFFLINE_PLAN.md`, `docs/BACKLOG.md`, `docs/ROADMAP.md` لا تُحذف اختبارات OFF منها أبدًا (تعديل بملحق موثق فقط).

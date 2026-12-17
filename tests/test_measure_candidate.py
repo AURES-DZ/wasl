@@ -153,14 +153,14 @@ class TestMeasureRecord(unittest.TestCase):
                             "done_bytes_at_kill": 100, "total_bytes": 100})):
                 r = sim.a.call("measure_record", {"record": rec})
                 self.assertFalse(r.get("ok"), r)
-                self.assertEqual(r.get("error"), "incomplete_measure_fields")
+                self.assertEqual(r.get("error"), "measure_record_incomplete_measure_fields")
                 self.assertEqual(r.get("field"), "kill_proof")
             # M1 missing ram_source: rejected naming the field.
             r = sim.a.call("measure_record", {"record": dict(
                 base, scenario="M1", cpu_pct=1.0, cpu_source="sim",
                 ram_peak=1024)})
             self.assertFalse(r.get("ok"), r)
-            self.assertEqual(r.get("error"), "incomplete_measure_fields")
+            self.assertEqual(r.get("error"), "measure_record_incomplete_measure_fields")
             self.assertEqual(r.get("field"), "ram_source")
             # Complete M2 and M1 records stored.
             r = sim.a.call("measure_record", {"record": dict(

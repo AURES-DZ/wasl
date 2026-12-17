@@ -710,127 +710,30 @@ class DeviceDaemon:
         return {"ok": False, "error": f"unknown_command:{cmd}"}
 
     # ------------------------------------------------- measurement records
-    _MEASURE_FIELDS = {
-        "cell", "model", "oem", "os_build", "wasl_commit", "scenario", "run",
-        "candidate", "candidate_implemented", "transport_baseline", "network",
-        "verdict", "reason", "duration_s", "bytes_total", "segments_sent_total",
-        "segments_verified", "resent_verified", "resume_first_chunk_s",
-        "resume_complete_s", "discovery_s", "kill_proof", "cpu_pct",
-        "cpu_source", "ram_peak", "ram_source", "pct_start", "pct_end",
-        "pct_per_gib", "mah_per_gib", "temp_start_c", "temp_end_c",
-        "segment_delay_ms", "job_id",
-    }
-    _MEASURE_NETWORK_FIELDS = {"ap", "band", "rtt_ms", "nat_case"}
-    _MEASURE_KILL_FIELDS = {"done_bytes_at_kill", "total_bytes"}
-    _FORBIDDEN_KEY_PARTS = ("path", "secret", "serial", "fingerprint",
-                            "password", "private_key")
-
-    def _measure_scan_forbidden(self, node,top: bool = True):
-        """Return offending field name (no content) or None. Recursive."""
-        import re as _re
-        if isinstance(node, dict):
-            for k, v in node.items():
-                lk = str(k).lower()
-                if lk in ("src", "dest", "peer_fp", "peer_addr", "address",
-                          "ip", "ip_address", "content", "file_content",
-                          "token", "api_key", "dest_dir", "filename",
-                          "file_name", "file_path") \
-                        or any(p in lk for p in self._FORBIDDEN_KEY_PARTS):
-                    return str(k)
-                hit = self._measure_scan_forbidden(v, top=False)
-                if hit:
-                    return hit
-        elif isinstance(node, (list, tuple)):
-            for item in node:
-                hit = self._measure_scan_forbidden(item, top=False)
-                if hit:
-                    return hit
-        elif isinstance(node, str):
-            if _re.fullmatch(r"[0-9a-f]{64}", node.strip()) \
-                    or "PRIVATE KEY" in node or "private_key" in node:
-                return "<value>"
-        return None
 
     def _measure_record(self, record: dict) -> dict:
         store = self.store
         job_id = record.get("job_id") if isinstance(record, dict) else None
-        bad = self._measure_scan_forbidden(record) if isinstance(record, dict) else "<record>"
-        if bad:
-            store.log_event(job_id if isinstance(job_id, str) else None,
-                            "measure_record_rejected", f"field={bad}")
-            return {"ok": False, "error": "measure_record_forbidden_field",
-                    "field": bad}
-        if not isinstance(record, dict):
-            return {"ok": False, "error": "measure_record_not_object"}
-        for k in record:
-            if k not in self._MEASURE_FIELDS:
-                store.log_event(job_id if isinstance(job_id, str) else None,
-                                "measure_record_rejected", f"field={k}")
-                return {"ok": False, "error": "measure_record_unknown_field",
-                        "field": str(k)}
-        for sub, allowed in (("network", self._MEASURE_NETWORK_FIELDS),
-                             ("kill_proof", self._MEASURE_KILL_FIELDS)):
-            sub_obj = record.get(sub)
-            if isinstance(sub_obj, dict):
-                for k in sub_obj:
-                    if k not in allowed:
-                        store.log_event(job_id if isinstance(job_id, str) else None,
-                                        "measure_record_rejected", f"field={k}")
-                        return {"ok": False, "error": "measure_record_unknown_field",
-                                "field": str(k)}
-            elif sub_obj is not None:
-                return {"ok": False, "error": f"measure_{sub}_not_object"}
-        candidate = record.get("candidate")
-        if candidate is not None and not tx.validate_measure_candidate(candidate):
-            return {"ok": False, "error": "invalid_measure_candidate"}
-        scenario = record.get("scenario")
-        if scenario is not None and scenario not in ("M1", "M2", "M3", "M4"):
-            return {"ok": False, "error": "invalid_measure_scenario"}
-        run_no = record.get("run")
-        if run_no is not None and not (isinstance(run_no, int) and 1 <= run_no <= 3):
-            return {"ok": False, "error": "invalid_measure_run"}
-        # RA-3/F1 section-4 completeness (same gate as scripts/p2a_record.py):
-        # M2 requires kill_proof integers with done<total; M1/M4 require
-        # cpu_pct/cpu_source/ram_peak/ram_source. Incomplete records are
-        # rejected as incomplete_measure_fields and never stored.
-        def _incomplete(field):
+
+        # Use shared validation (RA-3)
+        from core.measure_record import validate_measure_record, apply_measure_defaults
+        ok, error, field = validate_measure_record(record)
+        if not ok:
             store.log_event(job_id if isinstance(job_id, str) else None,
                             "measure_record_rejected", f"field={field}")
-            return {"ok": False, "error": "incomplete_measure_fields",
-                    "field": field}
+            return {"ok": False, "error": error, "field": field}
 
-        if scenario == "M2":
-            kp = record.get("kill_proof")
-            if not isinstance(kp, dict):
-                return _incomplete("kill_proof")
-            done_b, total_b = kp.get("done_bytes_at_kill"), kp.get("total_bytes")
-            if not (isinstance(done_b, int) and not isinstance(done_b, bool)
-                    and isinstance(total_b, int) and not isinstance(total_b, bool)
-                    and done_b >= 0 and done_b < total_b):
-                return _incomplete("kill_proof")
-        if scenario in ("M1", "M4"):
-            for f in ("cpu_pct", "cpu_source", "ram_peak", "ram_source"):
-                v = record.get(f)
-                if f in ("cpu_source", "ram_source"):
-                    if not isinstance(v, str) or not v.strip():
-                        return _incomplete(f)
-                elif not isinstance(v, (int, float)) or isinstance(v, bool):
-                    return _incomplete(f)
+        candidate = record.get("candidate")
         job = None
         if job_id is not None:
             job = store.get_job(job_id) if isinstance(job_id, str) else None
             if job is None:
                 return {"ok": False, "error": "job_not_found"}
-        sanitized = {k: v for k, v in record.items() if k != "job_id"}
-        # Daemon-forced semantics: baseline + implemented flag derive from
-        # the candidate, never from operator assertion.
-        sanitized["transport_baseline"] = "mTLS/TCP"
-        sanitized["candidate_implemented"] = (candidate == "mtls-tcp")
+
+        # Build job counters if job exists
+        job_counters = None
         if job is not None:
             counts = store.chunk_counts(job["job_id"])
-            sanitized["bytes_total"] = job["total_bytes"]
-            sanitized["segments_sent_total"] = counts["segments_sent_total"]
-            sanitized["segments_verified"] = counts["chunks"].get("verified", 0)
             sent = {}
             for ev in store.job_events(job["job_id"]):
                 if ev["event"] == "segment_sent":
@@ -841,7 +744,16 @@ class DeviceDaemon:
                 for si in store.verified_segments(job["job_id"], fi):
                     if sent.get(f"{fi}:{si}", 0) > 1:
                         resent += 1
-            sanitized["resent_verified"] = resent
+            job_counters = {
+                "bytes_total": job["total_bytes"],
+                "segments_sent_total": counts["segments_sent_total"],
+                "segments_verified": counts["chunks"].get("verified", 0),
+                "resent_verified": resent,
+            }
+
+        # Apply shared defaults (transport_baseline, candidate_implemented, verdict)
+        sanitized = apply_measure_defaults(record, candidate, job_counters)
+
         store.log_event(job["job_id"] if job else None, "measure_record",
                         json.dumps(sanitized, sort_keys=True)[:4000])
         return {"ok": True, "measure_record": sanitized}

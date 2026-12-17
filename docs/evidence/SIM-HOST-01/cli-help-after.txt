@@ -1,0 +1,56 @@
+usage: wasl [-h] [--control CONTROL] COMMAND ...
+
+WASL (وَصْل) — Local-first secure device transfer/sync
+
+positional arguments:
+  COMMAND
+    init                Create a new device identity (keys + self-signed cert)
+    daemon              Start the WASL daemon (transfer + discovery +
+                        telemetry)
+    status              Show daemon status (device, peers, jobs, telemetry,
+                        relay)
+    peers               List paired peers with trust levels and last-seen
+    notifications       List unread notifications
+    job                 Show detailed job status by ID
+    network-log         Show recent network events (connects, disconnects,
+                        errors)
+    discovery-log       Show discovery events for a specific job
+    make-qr             Generate a QR pairing payload
+    pair-scan           Scan a QR code to pair with a peer
+    revoke              Revoke trust for a peer (blocks future transfers)
+    send                Queue a new outbound transfer job
+    approve             Approve a pending manual-approval job
+    pause               Request pause of a running/queued job (stops at
+                        segment boundary)
+    resume              Resume a paused job
+    resolve-conflict    Resolve a file conflict on receiver side
+    set-peer-addr       Manually set/update a peer's address (bypasses
+                        discovery)
+    set-env             Set environment conditions for scheduling (network,
+                        charging, night window)
+    set-zero-cloud      Enable/disable Zero-Cloud mode (default: on)
+    set-relay           Configure relay/rendezvous settings
+    set-telemetry       Configure telemetry export (aggregated, encrypted,
+                        low-priority)
+    telemetry-export-now
+                        Trigger immediate telemetry export (bypasses
+                        scheduling)
+    set-diagnostics     Enable/disable per-tool diagnostics
+                        (transfer/sync/git)
+    set-measure-candidate
+                        Set transport candidate for measurement (default: off)
+    measure-record      Submit a P2-A measurement record (validated &
+                        sanitized)
+
+options:
+  -h, --help            show this help message and exit
+  --control CONTROL     loopback control address of a running daemon
+
+Command groups:
+  Device setup:   init, daemon
+  Status/query:   status, peers, notifications, job, network-log, discovery-log
+  Pairing:        make-qr, pair-scan, revoke
+  Transfer:       send, approve, pause, resume, resolve-conflict, set-peer-addr
+  Environment:    set-env, set-zero-cloud, set-relay
+  Telemetry:      set-telemetry, telemetry-export-now, set-diagnostics
+  Measurement:    set-measure-candidate, measure-record
